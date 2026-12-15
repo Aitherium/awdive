@@ -20,6 +20,7 @@ import subprocess
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
@@ -45,6 +46,31 @@ VISION_CANDIDATES: List[Tuple[str, str]] = [
     ("http://127.0.0.1:8080/v1/chat/completions", "default"),
 ]
 
+AITHERBITS_GROUNDER_MODELS: Tuple[str, ...] = (
+    "aitherbits-4b",
+    "aither-bits-4b",
+    "bonsai2-4b",
+)
+
+GROUNDER_PREFERRED_MODELS: Tuple[str, ...] = (
+    "aitherbits-4b",
+    "aither-bits-4b",
+    "bonsai2-4b",
+    "aither-grounder",
+    "aitherzeal-35b",
+    "aither-vision",
+)
+
+GROUNDER_CANDIDATES: List[Tuple[str, str]] = [
+    ("http://127.0.0.1:10000/v1/chat/completions", "aitherbits-4b"),
+    ("http://127.0.0.1:10000/v1/chat/completions", "aither-bits-4b"),
+    ("http://127.0.0.1:10000/v1/chat/completions", "bonsai2-4b"),
+    ("http://127.0.0.1:10000/v1/chat/completions", "aitherzeal-35b"),
+    ("https://127.0.0.1:8150/v1/chat/completions", "aitherbits-4b"),
+    ("https://127.0.0.1:8150/v1/chat/completions", "aither-grounder"),
+    ("http://127.0.0.1:8080/v1/chat/completions", "default"),
+]
+
 STRUCTURED_FALLBACK_CANDIDATES: List[Tuple[str, str]] = [
     ("https://127.0.0.1:8150/v1/chat/completions", "inkling-2-mini"),
     ("http://127.0.0.1:10000/v1/chat/completions", "default"),
@@ -54,6 +80,50 @@ STRUCTURED_FALLBACK_CANDIDATES: List[Tuple[str, str]] = [
 VL_PATCH_ALIGN = 32
 FASTEST_TARGET_DIMS: Tuple[int, int] = (640, 384)   # 20x12 = 240 visual tokens
 BALANCED_TARGET_DIMS: Tuple[int, int] = (1024, 640)  # 32x20 = 640 visual tokens
+
+# v2.0 prefix-KV session, EMA latency router, and dirty-tile fast-path constants
+MAX_SESSION_TURNS = 4
+LANE_COOLDOWN_S = 90.0
+LANE_EMA_ALPHA = 0.35
+DEFAULT_LOCAL_FIRST_MS = 1800.0
+DIRTY_SKIP_THRESHOLD_PCT = 0.5
+FASTEST_DIRTY_CROP_MAX_PCT = 25.0
+BALANCED_DIRTY_CROP_MAX_PCT = 35.0
+
+
+def _is_loopback_url(url: str) -> bool:
+    try:
+        host = (urllib.parse.urlparse(str(url or "")).hostname or "").strip().lower()
+    except Exception:
+        return False
+    return host in ("127.0.0.1", "localhost", "::1")
+
+
+def _is_local_priority_lane(url: str, model: str = "") -> bool:
+    """Return True for recovered local awzeal (:10000) or loopback AitherBits 4B / Bonsai2 4B lanes."""
+    u = str(url or "").strip().lower()
+    if "127.0.0.1:10000" in u or "localhost:10000" in u:
+        return True
+    if _is_loopback_url(u):
+        ml = str(model or "").strip().lower()
+        if ml in AITHERBITS_GROUNDER_MODELS or ml.startswith(("aitherbits", "aither-bits", "bonsai2")):
+            return True
+    return False
+
+
+def _is_crop_32_aligned(crop: Dict[str, Any], *, align: int = VL_PATCH_ALIGN) -> bool:
+    """Validate that a dirty crop declaring pixel dimensions is strictly `align`-aligned (default 32)."""
+    step = max(1, int(align))
+    raw_w = crop.get("width")
+    raw_h = crop.get("height")
+    if raw_w is None and raw_h is None:
+        return True
+    try:
+        w = int(raw_w)
+        h = int(raw_h)
+    except (TypeError, ValueError):
+        return False
+    return w > 0 and h > 0 and (w % step == 0) and (h % step == 0)
 
 
 def tier_target_dims(speed_tier: str) -> Tuple[int, int]:
@@ -215,8 +285,12 @@ def _select_dirty_crop(
     frame: ScreenFrame,
     *,
     cfg: Optional[Dict[str, Any]] = None,
+    speed_tier: Optional[str] = None,
 ) -> Optional[Dict[str, Any]]:
-    """Select the primary high-res dirty crop to attach alongside the overview frame, if enabled."""
+    """Select the primary 32-aligned high-res dirty crop to attach alongside the overview frame, if enabled.
+
+    In `fastest` tier, activates when `0.5 <= dirty_pct < 25.0` (unless `dirty_crop_max_pct` overrides it).
+    """
     cfg_map = cfg if isinstance(cfg, dict) else {}
     if "send_dirty_crops" in cfg_map:
         enabled = bool(cfg_map.get("send_dirty_crops"))
@@ -226,11 +300,16 @@ def _select_dirty_crop(
     if not enabled:
         return None
 
-    max_pct = float(cfg_map.get("dirty_crop_max_pct") or 35.0)
+    tier = str(speed_tier or cfg_map.get("speed_tier") or "fastest").strip().lower()
+    default_max = FASTEST_DIRTY_CROP_MAX_PCT if tier == "fastest" else BALANCED_DIRTY_CROP_MAX_PCT
+    raw_max = cfg_map.get("dirty_crop_max_pct")
+    max_pct = float(raw_max) if raw_max not in (None, "") else default_max
+
     raw_pct = getattr(frame, "dirty_pct", None)
     if raw_pct is not None:
         try:
-            if float(raw_pct) >= max_pct:
+            pct_val = float(raw_pct)
+            if pct_val < DIRTY_SKIP_THRESHOLD_PCT or pct_val >= max_pct:
                 return None
         except (TypeError, ValueError):
             pass
@@ -239,7 +318,11 @@ def _select_dirty_crop(
     if not isinstance(crops, (list, tuple)) or not crops:
         return None
     for crop in crops:
-        if isinstance(crop, dict) and str(crop.get("b64_jpeg") or "").strip():
+        if (
+            isinstance(crop, dict)
+            and str(crop.get("b64_jpeg") or "").strip()
+            and _is_crop_32_aligned(crop)
+        ):
             return crop
     return None
 
@@ -475,6 +558,33 @@ def _ssl_noverify() -> ssl.SSLContext:
     return ctx
 
 
+def _pick_available_model(
+    models: Sequence[Any],
+    preferred_ids: Sequence[str],
+    fallback_id: str,
+) -> Optional[str]:
+    """Select the highest-priority available model id from an OpenAI `/v1/models` list."""
+    available: List[str] = []
+    for m in models:
+        if not isinstance(m, dict):
+            continue
+        mid = str(m.get("id") or "").strip()
+        if not mid:
+            continue
+        avail = (m.get("aither") or {}).get("available") if isinstance(m.get("aither"), dict) else None
+        if avail is False:
+            continue
+        available.append(mid)
+    if not available:
+        return None
+    by_lower = {mid.lower(): mid for mid in available}
+    for pref in preferred_ids:
+        pl = str(pref or "").strip().lower()
+        if pl and pl in by_lower:
+            return by_lower[pl]
+    return available[0] or fallback_id
+
+
 def probe_vision_backend(cfg: Dict[str, Any]) -> Tuple[str, str]:
     """Return the fastest live (chat_completions_url, model_id) supporting multimodal vision."""
     custom_url = str(
@@ -498,40 +608,97 @@ def probe_vision_backend(cfg: Dict[str, Any]) -> Tuple[str, str]:
         return (u, custom_model or "aither-vision")
 
     ctx = _ssl_noverify()
-    # 1. Probe configured/local OpenAI-compatible vision endpoints (e.g. MicroScheduler :8150, awzeal :10000, llama.cpp :8080)
-    probe_bases: List[Tuple[str, str]] = []
+    # 1. Probe local-first OpenAI-compatible vision endpoints (recovered local awzeal :10000, MicroScheduler :8150, llama.cpp :8080)
+    probe_bases: List[Tuple[str, Tuple[str, ...]]] = []
     extra_eps = list(cfg.get("vision_endpoints") or [])
     env_eps = os.environ.get("AWDIVE_VISION_ENDPOINTS", "")
     if env_eps:
         extra_eps.extend(p.strip() for p in env_eps.split(",") if p.strip())
     for extra in extra_eps:
         if isinstance(extra, str) and extra.strip():
-            probe_bases.append((extra.strip().rstrip("/"), "aither-vision"))
+            probe_bases.append((extra.strip().rstrip("/"), ("aither-vision", "aitherzeal-35b", *AITHERBITS_GROUNDER_MODELS)))
     probe_bases.extend([
-        ("https://127.0.0.1:8150", "aither-vision"),
-        ("http://127.0.0.1:10000", "aitherzeal-35b"),
-        ("http://127.0.0.1:8080", "default"),
+        ("http://127.0.0.1:10000", ("aitherzeal-35b", *AITHERBITS_GROUNDER_MODELS, "aither-vision")),
+        ("https://127.0.0.1:8150", ("aither-vision", "aitherzeal-35b", *AITHERBITS_GROUNDER_MODELS)),
+        ("http://127.0.0.1:8080", ("default", "aitherzeal-35b", *AITHERBITS_GROUNDER_MODELS)),
     ])
-    for base, preferred in probe_bases:
+    for base, preferred_ids in probe_bases:
         try:
             with urllib.request.urlopen(
                 f"{base}/v1/models",
-                timeout=2.5,
+                timeout=2.0,
                 context=ctx if base.startswith("https://") else None,
             ) as r:
                 d = json.loads(r.read().decode("utf-8", "ignore"))
             models = d.get("data") or []
-            for m in models:
-                mid = str(m.get("id") or "")
-                avail = (m.get("aither") or {}).get("available")
-                if mid == preferred and (avail is None or avail is True):
-                    return (f"{base}/v1/chat/completions", preferred)
-            if models:
-                return (f"{base}/v1/chat/completions", str(models[0].get("id") or preferred))
+            chosen = _pick_available_model(models, preferred_ids, preferred_ids[0])
+            if chosen:
+                return (f"{base}/v1/chat/completions", chosen)
         except Exception:
             pass
 
     return VISION_CANDIDATES[0]
+
+
+def probe_grounder_backend(cfg: Dict[str, Any]) -> Tuple[str, str]:
+    """Resolve or auto-discover a local-first fast UI grounder (AitherBits 4B / Bonsai2 4B / local awzeal :10000).
+
+    Opt-in by default: returns `("", "")` when `grounder_url` is empty unless `auto_discover_grounder` is True.
+    Set `grounder_url="auto"` (or `AWDIVE_GROUNDER_URL=auto`) to auto-discover live local grounder models.
+    """
+    raw_url = str(
+        cfg.get("grounder_url")
+        or os.environ.get("AWDIVE_GROUNDER_URL")
+        or ""
+    ).strip()
+    custom_model = str(
+        cfg.get("grounder_model")
+        or os.environ.get("AWDIVE_GROUNDER_MODEL")
+        or ""
+    ).strip()
+    auto_flag = raw_url.lower() == "auto" or bool(cfg.get("auto_discover_grounder"))
+    if not raw_url and not auto_flag:
+        return ("", "")
+    if raw_url and not auto_flag:
+        return (_normalize_completions_url(raw_url), custom_model or "aither-grounder")
+
+    ctx = _ssl_noverify()
+    preferred_ids: Tuple[str, ...] = (
+        (custom_model, *GROUNDER_PREFERRED_MODELS) if custom_model else GROUNDER_PREFERRED_MODELS
+    )
+    probe_bases: List[str] = []
+    extra_eps = list(cfg.get("grounder_endpoints") or [])
+    env_eps = os.environ.get("AWDIVE_GROUNDER_ENDPOINTS", "")
+    if env_eps:
+        extra_eps.extend(p.strip() for p in env_eps.split(",") if p.strip())
+    for extra in extra_eps:
+        if isinstance(extra, str) and extra.strip():
+            b = extra.strip().rstrip("/")
+            if b.endswith("/v1/chat/completions"):
+                b = b[: -len("/v1/chat/completions")]
+            elif b.endswith("/v1"):
+                b = b[: -len("/v1")]
+            if b and b not in probe_bases:
+                probe_bases.append(b)
+    for default_base in ("http://127.0.0.1:10000", "https://127.0.0.1:8150", "http://127.0.0.1:8080"):
+        if default_base not in probe_bases:
+            probe_bases.append(default_base)
+
+    for base in probe_bases:
+        try:
+            with urllib.request.urlopen(
+                f"{base}/v1/models",
+                timeout=1.5,
+                context=ctx if base.startswith("https://") else None,
+            ) as r:
+                d = json.loads(r.read().decode("utf-8", "ignore"))
+            models = d.get("data") or []
+            chosen = _pick_available_model(models, preferred_ids, custom_model or "aitherbits-4b")
+            if chosen:
+                return (f"{base}/v1/chat/completions", chosen)
+        except Exception:
+            pass
+    return ("", "")
 
 
 def _extract_json_obj(raw: str) -> Optional[Dict[str, Any]]:
@@ -727,6 +894,12 @@ class AwdiveEngine:
         self._single_image_urls: set[str] = set()
         self._vlm_cooldown_until = 0.0
         self._last_latency_ms = 0.0
+        # v2.0 persistent prefix-KV session, EMA latency router, and dirty-tile fast-path state
+        self._session_turns: List[Dict[str, str]] = []
+        self._session_sys_prompt: str = ""
+        self._lane_ema_ms: Dict[Tuple[str, str], float] = {}
+        self._lane_cooldown_until: Dict[Tuple[str, str], float] = {}
+        self._unchanged_skips: int = 0
 
     def _handle_cursor_step(self, x: int, y: int) -> None:
         if self.on_cursor:
@@ -735,14 +908,163 @@ class AwdiveEngine:
             except Exception:
                 pass
 
+    def reset_session(self) -> None:
+        """Reset the rolling prefix-KV conversation turn cache and anchored system prompt."""
+        with self._lock:
+            self._session_turns.clear()
+            self._session_sys_prompt = ""
+
+    def _use_prefix_cache(self) -> bool:
+        return bool(self.cfg.get("use_prefix_cache", True))
+
+    def _get_session_system_prompt(self) -> str:
+        if not self._use_prefix_cache():
+            return self._build_system_prompt()
+        with self._lock:
+            if not self._session_sys_prompt:
+                self._session_sys_prompt = self._build_system_prompt()
+            return self._session_sys_prompt
+
+    def _build_session_messages(self, sys_prompt: str, current_user_content: Any) -> List[Dict[str, Any]]:
+        messages: List[Dict[str, Any]] = [{"role": "system", "content": sys_prompt}]
+        if self._use_prefix_cache():
+            with self._lock:
+                turns = list(self._session_turns[-MAX_SESSION_TURNS:])
+            for turn in turns:
+                messages.append({"role": "user", "content": turn["user"]})
+                messages.append({"role": "assistant", "content": turn["assistant"]})
+        messages.append({"role": "user", "content": current_user_content})
+        return messages
+
+    def _record_session_turn(
+        self,
+        user_text: str,
+        assistant_text: str,
+        *,
+        run_id: Optional[int] = None,
+        stop_ev: Optional[threading.Event] = None,
+    ) -> None:
+        if not self._use_prefix_cache():
+            return
+        if stop_ev is not None and stop_ev.is_set():
+            return
+        with self._lock:
+            if run_id is not None and run_id != self._run_id:
+                return
+            self._session_turns.append({
+                "user": str(user_text),
+                "assistant": str(assistant_text),
+            })
+            if len(self._session_turns) > MAX_SESSION_TURNS:
+                self._session_turns = self._session_turns[-MAX_SESSION_TURNS:]
+
+    def _local_first_threshold_ms(self) -> float:
+        try:
+            return max(100.0, float(self.cfg.get("local_first_ms") or DEFAULT_LOCAL_FIRST_MS))
+        except (TypeError, ValueError):
+            return DEFAULT_LOCAL_FIRST_MS
+
+    def _record_lane_success(self, url: str, model: str, latency_ms: float) -> float:
+        key = (_normalize_completions_url(url), str(model))
+        lat = max(0.0, float(latency_ms))
+        with self._lock:
+            prev = self._lane_ema_ms.get(key)
+            ema = lat if prev is None else (LANE_EMA_ALPHA * lat + (1.0 - LANE_EMA_ALPHA) * prev)
+            self._lane_ema_ms[key] = round(ema, 1)
+            self._lane_cooldown_until.pop(key, None)
+            return self._lane_ema_ms[key]
+
+    def _demote_lane(self, url: str, model: str, *, cooldown_s: float = LANE_COOLDOWN_S) -> float:
+        key = (_normalize_completions_url(url), str(model))
+        until = time.monotonic() + max(0.0, float(cooldown_s))
+        with self._lock:
+            self._lane_cooldown_until[key] = until
+        return until
+
+    def _is_lane_cooled_down(self, url: str, model: str, *, now: Optional[float] = None) -> bool:
+        ts = time.monotonic() if now is None else float(now)
+        key = (_normalize_completions_url(url), str(model))
+        with self._lock:
+            until = self._lane_cooldown_until.get(key, 0.0)
+            if until <= ts:
+                self._lane_cooldown_until.pop(key, None)
+                return False
+            return True
+
+    def _rank_candidates(
+        self,
+        candidates: Sequence[Tuple[str, str]],
+        *,
+        has_explicit_override: bool = False,
+        include_cooled: bool = False,
+        now: Optional[float] = None,
+    ) -> List[Tuple[str, str]]:
+        """Order `(url, model)` lanes with adaptive local-first EMA promotion and 90s demotion filtering."""
+        ts = time.monotonic() if now is None else float(now)
+        local_thresh = self._local_first_threshold_ms()
+        deduped: List[Tuple[str, str]] = []
+        for u, m in candidates:
+            nu = _normalize_completions_url(u)
+            if not nu:
+                continue
+            pair = (nu, str(m))
+            if pair not in deduped:
+                deduped.append(pair)
+
+        with self._lock:
+            ema_snap = dict(self._lane_ema_ms)
+            # Prune expired cooldowns while snapshotting
+            expired = [k for k, until in self._lane_cooldown_until.items() if until <= ts]
+            for k in expired:
+                self._lane_cooldown_until.pop(k, None)
+            cd_snap = dict(self._lane_cooldown_until)
+
+        scored: List[Tuple[Tuple[int, float, int], Tuple[str, str]]] = []
+        for idx, pair in enumerate(deduped):
+            u, m = pair
+            until = cd_snap.get(pair, 0.0)
+            cooled = until > ts
+            if cooled and not include_cooled:
+                continue
+            is_local = _is_local_priority_lane(u, m)
+            ema = ema_snap.get(pair)
+            if cooled:
+                sort_key = (2, until, idx)
+            elif is_local and ema is not None and ema < local_thresh:
+                sort_key = (0, ema, idx)
+            elif is_local and ema is None and not has_explicit_override:
+                sort_key = (0, local_thresh, idx)
+            elif ema is not None:
+                sort_key = (1, ema, idx)
+            else:
+                sort_key = (1, local_thresh + 10000.0 + float(idx), idx)
+            scored.append((sort_key, pair))
+
+        scored.sort(key=lambda item: item[0])
+        return [pair for _, pair in scored]
+
     def update_config(self, updates: Dict[str, Any]) -> Dict[str, Any]:
         with self._lock:
+            prev_mode = self._mode
+            prev_tier = str(self.cfg.get("speed_tier") or "fastest")
+            prev_prefix = bool(self.cfg.get("use_prefix_cache", True))
+            prev_vurl = str(self.cfg.get("vision_url") or "")
+            prev_vmod = str(self.cfg.get("vision_model") or "")
             self.cfg.update(updates)
             self._mode = str(self.cfg.get("mode") or "drive")
             max_dim = tier_target_dims(str(self.cfg.get("speed_tier") or "fastest"))[0]
             self.stream.configure(fps=float(self.cfg.get("stream_fps") or 3.5), max_dim=max_dim)
             self._vision_url, self._vision_model = probe_vision_backend(self.cfg)
             self._grounder_url, self._grounder_model = self._resolve_grounder()
+            if (
+                self._mode != prev_mode
+                or str(self.cfg.get("speed_tier") or "fastest") != prev_tier
+                or bool(self.cfg.get("use_prefix_cache", True)) != prev_prefix
+                or str(self.cfg.get("vision_url") or "") != prev_vurl
+                or str(self.cfg.get("vision_model") or "") != prev_vmod
+            ):
+                self._session_turns.clear()
+                self._session_sys_prompt = ""
         self._emit_state()
         return dict(self.cfg)
 
@@ -755,7 +1077,17 @@ class AwdiveEngine:
             pass
 
     def get_status(self) -> Dict[str, Any]:
+        now = time.monotonic()
         with self._lock:
+            cooled_lanes = [
+                f"{m}@{u}"
+                for (u, m), until in self._lane_cooldown_until.items()
+                if until > now
+            ]
+            lane_ema = {
+                f"{m}@{u}": ms
+                for (u, m), ms in self._lane_ema_ms.items()
+            }
             return {
                 "phase": self._phase,
                 "status_text": self._status_text,
@@ -771,6 +1103,12 @@ class AwdiveEngine:
                 "grounder_url": self._grounder_url,
                 "grounder_model": self._grounder_model,
                 "last_latency_ms": self._last_latency_ms,
+                "local_first_ms": self._local_first_threshold_ms(),
+                "lane_ema_ms": lane_ema,
+                "cooled_lanes": cooled_lanes,
+                "use_prefix_cache": self._use_prefix_cache(),
+                "session_turns": len(self._session_turns),
+                "unchanged_skips": self._unchanged_skips,
                 "partial_transcript": self._partial_preview,
                 "stream": self.stream.stats(),
                 "history": list(self._history[-6:]),
@@ -848,12 +1186,17 @@ class AwdiveEngine:
             return {"ok": False, "error": "empty goal"}
 
         with self._lock:
+            prev_mode = self._mode
             if mode in ("drive", "guide"):
                 self._mode = mode
+            mode_changed = self._mode != prev_mode
             self._last_partial_transcript = ""
             self._partial_preview = ""
             # If already running, treat as live mid-stream steering/redirection!
             if self._worker and self._worker.is_alive() and self._phase in ("seeing", "acting", "awaiting_confirm"):
+                if mode_changed:
+                    self._session_turns.clear()
+                    self._session_sys_prompt = ""
                 if self._partial_steer_pending and self._steering_queue:
                     self._steering_queue[-1] = clean
                 else:
@@ -877,6 +1220,9 @@ class AwdiveEngine:
             self._history = []
             self._steering_queue = []
             self._partial_steer_pending = False
+            self._session_turns.clear()
+            self._session_sys_prompt = ""
+            self._unchanged_skips = 0
             self._phase = "seeing"
             self._status_text = f"Seeing screen for: {clean[:58]}"
             self.stream.start()
@@ -926,6 +1272,8 @@ class AwdiveEngine:
             self._last_partial_transcript = ""
             self._partial_preview = ""
             self._partial_steer_pending = False
+            self._session_turns.clear()
+            self._session_sys_prompt = ""
             self._phase = "paused_takeover" if paused_takeover else "idle"
             self._status_text = reason
         self.stream.stop()
@@ -1002,9 +1350,9 @@ class AwdiveEngine:
             "- When the task is complete (or in Guide mode once annotations are drawn), finish with {\"type\": \"done\", \"summary\": \"...\"}."
         )
 
-    def _resolve_vision_candidates(self) -> List[Tuple[str, str]]:
+    def _resolve_vision_candidates(self, *, include_cooled: bool = False) -> List[Tuple[str, str]]:
         candidates: List[Tuple[str, str]] = []
-        if self._vision_url:
+        if self._vision_url and not str(self._vision_model or "").endswith("+ocr"):
             candidates.append((_normalize_completions_url(self._vision_url), self._vision_model))
         cfg_url = str(
             self.cfg.get("vision_url")
@@ -1036,7 +1384,11 @@ class AwdiveEngine:
         for cu, cm in VISION_CANDIDATES:
             if (cu, cm) not in candidates:
                 candidates.append((cu, cm))
-        return candidates
+        return self._rank_candidates(
+            candidates,
+            has_explicit_override=bool(cfg_url),
+            include_cooled=include_cooled,
+        )
 
     def _resolve_fallback_candidates(self) -> List[Tuple[str, str]]:
         fallback_cands: List[Tuple[str, str]] = []
@@ -1063,24 +1415,54 @@ class AwdiveEngine:
 
     def _resolve_grounder(self) -> Tuple[str, str]:
         """Resolve optional fast local grounder endpoint (2-Tier Planner + Grounder)."""
+        return probe_grounder_backend(self.cfg)
+
+    def _resolve_grounder_candidates(self, *, include_cooled: bool = False) -> List[Tuple[str, str]]:
+        """Return EMA-ranked grounder `(url, model)` lanes, prioritizing healthy local AitherBits 4B / :10000."""
         raw_url = str(
             self.cfg.get("grounder_url")
             or os.environ.get("AWDIVE_GROUNDER_URL")
             or ""
         ).strip()
-        if not raw_url:
-            return ("", "")
-        model = str(
+        auto_mode = raw_url.lower() == "auto" or bool(self.cfg.get("auto_discover_grounder"))
+        g_url, g_model = self._resolve_grounder()
+        candidates: List[Tuple[str, str]] = []
+        if g_url:
+            candidates.append((_normalize_completions_url(g_url), g_model))
+        elif getattr(self, "_grounder_url", ""):
+            candidates.append((_normalize_completions_url(self._grounder_url), self._grounder_model or "aither-grounder"))
+
+        extra_eps = list(self.cfg.get("grounder_endpoints") or [])
+        env_eps = os.environ.get("AWDIVE_GROUNDER_ENDPOINTS", "")
+        if env_eps:
+            extra_eps.extend(p.strip() for p in env_eps.split(",") if p.strip())
+        extra_model = str(
             self.cfg.get("grounder_model")
             or os.environ.get("AWDIVE_GROUNDER_MODEL")
-            or "aither-grounder"
-        ).strip() or "aither-grounder"
-        return (_normalize_completions_url(raw_url), model)
+            or "aitherbits-4b"
+        ).strip() or "aitherbits-4b"
+        for ep in extra_eps:
+            if isinstance(ep, str) and ep.strip():
+                pair = (_normalize_completions_url(ep), extra_model)
+                if pair not in candidates:
+                    candidates.append(pair)
+
+        if auto_mode:
+            for cu, cm in GROUNDER_CANDIDATES:
+                if (cu, cm) not in candidates:
+                    candidates.append((cu, cm))
+
+        if not candidates:
+            return []
+        return self._rank_candidates(
+            candidates,
+            has_explicit_override=bool(raw_url and not auto_mode),
+            include_cooled=include_cooled,
+        )
 
     def _should_refine_click(self, act: Dict[str, Any]) -> bool:
         """Return True when a click action should be refined via the fast local grounder."""
-        g_url, _ = self._resolve_grounder()
-        if not g_url:
+        if not self._resolve_grounder_candidates():
             return False
         label = str(act.get("label") or act.get("target") or "").strip()
         if not label:
@@ -1106,10 +1488,11 @@ class AwdiveEngine:
     ) -> Optional[Tuple[float, float]]:
         """Call the configured fast local grounder to refine click `(x, y)` in 0..1000 coords.
 
-        Strictly fail-soft: returns None on any network/parse error so the caller falls back cleanly.
+        Passes 32-aligned `dirty_crops[0]` alongside the overview frame when `0.5 <= dirty_pct < 25.0`
+        in `fastest` tier, tracks per-lane EMA latency & 90s demotions, and fails soft to None.
         """
-        g_url, g_model = self._resolve_grounder()
-        if not g_url:
+        candidates = self._resolve_grounder_candidates()
+        if not candidates:
             return None
         label = str(act.get("label") or act.get("target") or "").strip()
         if not label:
@@ -1123,41 +1506,92 @@ class AwdiveEngine:
                 pass
         hint_bits.append('Return ONLY JSON: {"x": 0..1000, "y": 0..1000}.')
 
+        speed_tier = str(self.cfg.get("speed_tier") or "fastest").strip().lower()
         img_b64, _, _ = _prepare_vlm_image_b64(frame, speed_tier="fastest")
-        payload = {
-            "model": g_model,
-            "temperature": 0.0,
-            "max_tokens": 48,
-            "messages": [
-                {
-                    "role": "system",
-                    "content": 'Precise UI grounder. Coords are 0..1000. Reply ONLY with JSON {"x":0..1000,"y":0..1000}.',
-                },
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": " ".join(hint_bits)},
-                        {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{img_b64}"}},
-                    ],
-                },
-            ],
-        }
+        base_content: List[Dict[str, Any]] = [
+            {"type": "text", "text": " ".join(hint_bits)},
+            {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{img_b64}"}},
+        ]
+        multi_content: Optional[List[Dict[str, Any]]] = None
+        if speed_tier == "fastest":
+            dirty_crop = _select_dirty_crop(frame, cfg=self.cfg, speed_tier="fastest")
+            if dirty_crop is not None:
+                crop_b64 = str(dirty_crop.get("b64_jpeg") or "").strip()
+                if crop_b64:
+                    cx = dirty_crop.get("x", 0)
+                    cy = dirty_crop.get("y", 0)
+                    cw = dirty_crop.get("w", 0)
+                    ch = dirty_crop.get("h", 0)
+                    multi_content = list(base_content) + [
+                        {
+                            "type": "text",
+                            "text": f"High-res zoom of changed region ({cx},{cy},{cw},{ch}) in 0..1000 screen coords:",
+                        },
+                        {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{crop_b64}"}},
+                    ]
+
         timeout_s = max(0.3, min(10.0, float(self.cfg.get("grounder_timeout_s") or 2.5)))
-        req = urllib.request.Request(
-            g_url,
-            data=json.dumps(payload).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        ctx = _ssl_noverify() if g_url.startswith("https://") else None
-        try:
-            with urllib.request.urlopen(req, timeout=timeout_s, context=ctx) as resp:
-                data = json.loads(resp.read().decode("utf-8", errors="replace"))
-            content, _ = _extract_completion_text(data)
-            obj = _extract_json_obj(content)
-            return _parse_grounder_point(obj)
-        except Exception:
-            return None
+        use_prefix_cache = self._use_prefix_cache()
+
+        for g_url, g_model in candidates:
+            use_multi = multi_content is not None and g_url not in self._single_image_urls
+            attempts = [multi_content, base_content] if use_multi else [base_content]
+            for attempt_idx, user_content in enumerate(attempts):
+                payload: Dict[str, Any] = {
+                    "model": g_model,
+                    "temperature": 0.0,
+                    "max_tokens": 48,
+                    "messages": [
+                        {
+                            "role": "system",
+                            "content": 'Precise UI grounder. Coords are 0..1000. Reply ONLY with JSON {"x":0..1000,"y":0..1000}.',
+                        },
+                        {
+                            "role": "user",
+                            "content": user_content,
+                        },
+                    ],
+                }
+                if use_prefix_cache:
+                    payload["cache_prompt"] = True
+                req = urllib.request.Request(
+                    g_url,
+                    data=json.dumps(payload).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                ctx = _ssl_noverify() if g_url.startswith("https://") else None
+                t0 = time.monotonic()
+                try:
+                    with urllib.request.urlopen(req, timeout=timeout_s, context=ctx) as resp:
+                        data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                    lat_ms = round((time.monotonic() - t0) * 1000.0, 1)
+                    content, comp_tok = _extract_completion_text(data)
+                    if not content.strip() or comp_tok == 0:
+                        if use_multi and attempt_idx == 0:
+                            self._single_image_urls.add(g_url)
+                            continue
+                        self._demote_lane(g_url, g_model, cooldown_s=LANE_COOLDOWN_S)
+                        break
+                    obj = _extract_json_obj(content)
+                    pt = _parse_grounder_point(obj)
+                    if pt is not None:
+                        self._record_lane_success(g_url, g_model, lat_ms)
+                        with self._lock:
+                            self._grounder_url, self._grounder_model = g_url, g_model
+                        return pt
+                    break
+                except urllib.error.HTTPError as exc:
+                    if use_multi and attempt_idx == 0 and exc.code < 500:
+                        self._single_image_urls.add(g_url)
+                        continue
+                    if exc.code >= 500:
+                        self._demote_lane(g_url, g_model, cooldown_s=LANE_COOLDOWN_S)
+                    break
+                except Exception:
+                    self._demote_lane(g_url, g_model, cooldown_s=LANE_COOLDOWN_S)
+                    break
+        return None
 
     def _collect_frame_dom_elements(self, frame: ScreenFrame) -> List[Dict[str, Any]]:
         """Collect interactive browser DOM elements via CDP when the active window is a browser/Electron app."""
@@ -1202,7 +1636,8 @@ class AwdiveEngine:
 
         speed_tier = str(self.cfg.get("speed_tier") or "fastest").strip().lower()
         max_steps = int(self.cfg.get("max_steps") or 18)
-        sys_prompt = self._build_system_prompt()
+        use_prefix_cache = self._use_prefix_cache()
+        sys_prompt = self._get_session_system_prompt()
         dom_elements = self._collect_frame_dom_elements(frame)
         ctx_lines = build_planner_context(
             frame,
@@ -1214,11 +1649,12 @@ class AwdiveEngine:
             speed_tier=speed_tier,
             dom_elements=dom_elements,
         )
+        user_text = "\n".join(ctx_lines)
         img_b64, _, _ = _prepare_vlm_image_b64(frame, speed_tier=speed_tier)
-        dirty_crop = _select_dirty_crop(frame, cfg=self.cfg)
+        dirty_crop = _select_dirty_crop(frame, cfg=self.cfg, speed_tier=speed_tier)
 
         base_user_content: List[Dict[str, Any]] = [
-            {"type": "text", "text": "\n".join(ctx_lines)},
+            {"type": "text", "text": user_text},
             {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{img_b64}"}},
         ]
         multi_user_content: Optional[List[Dict[str, Any]]] = None
@@ -1237,13 +1673,13 @@ class AwdiveEngine:
                     {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{crop_b64}"}},
                 ]
 
-        candidates = self._resolve_vision_candidates()
+        candidates = self._resolve_vision_candidates(include_cooled=False)
 
         errs: List[str] = []
         parsed: Optional[Dict[str, Any]] = None
         raw_fallback_text = ""
 
-        if time.monotonic() >= self._vlm_cooldown_until:
+        if time.monotonic() >= self._vlm_cooldown_until and candidates:
             for url, model in candidates:
                 if _is_stale():
                     return {"thought": "", "actions": []}
@@ -1252,15 +1688,14 @@ class AwdiveEngine:
                 for attempt_idx, user_content in enumerate(attempts):
                     if _is_stale():
                         return {"thought": "", "actions": []}
-                    payload = {
+                    payload: Dict[str, Any] = {
                         "model": model,
                         "temperature": 0.1,
                         "max_tokens": 320 if speed_tier == "fastest" else 560,
-                        "messages": [
-                            {"role": "system", "content": sys_prompt},
-                            {"role": "user", "content": user_content},
-                        ],
+                        "messages": self._build_session_messages(sys_prompt, user_content),
                     }
+                    if use_prefix_cache:
+                        payload["cache_prompt"] = True
                     t0 = time.monotonic()
                     req = urllib.request.Request(
                         url,
@@ -1269,44 +1704,57 @@ class AwdiveEngine:
                         method="POST",
                     )
                     ctx = _ssl_noverify() if url.startswith("https://") else None
-                    t_lim = 2.5 if "127.0.0.1:10000" in url else 7.5
+                    t_lim = 2.5 if _is_local_priority_lane(url, model) else 7.5
                     try:
                         with urllib.request.urlopen(req, timeout=t_lim, context=ctx) as resp:
                             data = json.loads(resp.read().decode("utf-8", errors="replace"))
                         if _is_stale():
                             return {"thought": "", "actions": []}
+                        lat_ms = round((time.monotonic() - t0) * 1000.0, 1)
                         content, comp_tok = _extract_completion_text(data)
-                        if not content.strip():
+                        if not content.strip() or comp_tok == 0:
                             if use_multi and attempt_idx == 0:
                                 self._single_image_urls.add(url)
                                 continue
+                            self._demote_lane(url, model, cooldown_s=LANE_COOLDOWN_S)
                             errs.append(f"{model}: empty completion (tokens={comp_tok})")
                             break
                         obj = _extract_json_obj(content)
                         if obj is not None:
                             parsed = obj
+                            self._record_lane_success(url, model, lat_ms)
+                            self._record_session_turn(
+                                user_text,
+                                json.dumps(obj, separators=(",", ":")),
+                                run_id=run_id,
+                                stop_ev=stop_ev,
+                            )
                             with self._lock:
                                 if not _is_stale():
                                     self._vision_url, self._vision_model = url, model
-                                    self._last_latency_ms = round((time.monotonic() - t0) * 1000.0, 1)
+                                    self._last_latency_ms = lat_ms
+                                    self._vlm_cooldown_until = 0.0
                             break
                         if not raw_fallback_text:
                             raw_fallback_text = content.strip()
                         errs.append(f"{model}: non-JSON response")
                         break
                     except urllib.error.HTTPError as exc:
-                        if use_multi and attempt_idx == 0:
+                        if use_multi and attempt_idx == 0 and exc.code < 500:
                             self._single_image_urls.add(url)
                             continue
+                        if exc.code >= 500:
+                            self._demote_lane(url, model, cooldown_s=LANE_COOLDOWN_S)
                         errs.append(f"{model}: {exc}")
                         break
                     except Exception as exc:
+                        self._demote_lane(url, model, cooldown_s=LANE_COOLDOWN_S)
                         errs.append(f"{model}: {exc}")
                         break
                 if parsed is not None:
                     break
             if parsed is None and not _is_stale():
-                self._vlm_cooldown_until = time.monotonic() + 90.0
+                self._vlm_cooldown_until = time.monotonic() + LANE_COOLDOWN_S
 
         # Hybrid Structured AT-SPI + DOM + Dark-Mode OCR + Window-Geometry Fallback if VLM lane is busy/unavailable
         if parsed is None:
@@ -1324,14 +1772,14 @@ class AwdiveEngine:
                 ocr_items=ocr_items,
                 dom_elements=dom_elements,
             )
-            text_payload = {
+            ocr_user_text = "\n".join(ocr_ctx_lines)
+            text_payload: Dict[str, Any] = {
                 "temperature": 0.1,
                 "max_tokens": 300 if speed_tier == "fastest" else 420,
-                "messages": [
-                    {"role": "system", "content": sys_prompt},
-                    {"role": "user", "content": "\n".join(ocr_ctx_lines)},
-                ],
+                "messages": self._build_session_messages(sys_prompt, ocr_user_text),
             }
+            if use_prefix_cache:
+                text_payload["cache_prompt"] = True
             for url, model in self._resolve_fallback_candidates():
                 if _is_stale():
                     return {"thought": "", "actions": []}
@@ -1349,17 +1797,25 @@ class AwdiveEngine:
                         data = json.loads(resp.read().decode("utf-8", errors="replace"))
                     if _is_stale():
                         return {"thought": "", "actions": []}
+                    lat_ms = round((time.monotonic() - t0) * 1000.0, 1)
                     content, comp_tok = _extract_completion_text(data)
-                    if not content.strip():
+                    if not content.strip() or comp_tok == 0:
                         errs.append(f"{model}+ocr: empty completion (tokens={comp_tok})")
                         continue
                     obj = _extract_json_obj(content)
                     if obj is not None:
                         parsed = obj
+                        self._record_lane_success(url, f"{model}+ocr", lat_ms)
+                        self._record_session_turn(
+                            ocr_user_text,
+                            json.dumps(obj, separators=(",", ":")),
+                            run_id=run_id,
+                            stop_ev=stop_ev,
+                        )
                         with self._lock:
                             if not _is_stale():
                                 self._vision_url, self._vision_model = url, f"{model}+ocr"
-                                self._last_latency_ms = round((time.monotonic() - t0) * 1000.0, 1)
+                                self._last_latency_ms = lat_ms
                         break
                     if not raw_fallback_text:
                         raw_fallback_text = content.strip()
@@ -1767,6 +2223,32 @@ class AwdiveEngine:
 
         return (f"unknown({kind})", False)
 
+    def _should_skip_unchanged_frame(
+        self,
+        frame: ScreenFrame,
+        *,
+        step: int,
+        steer_notes: Sequence[str],
+        consecutive_skips: int = 0,
+    ) -> bool:
+        """Return True when `step > 0`, `dirty_pct < 0.5`, and no user steering arrived so we avoid redundant VLM calls."""
+        if step <= 0 or steer_notes:
+            return False
+        try:
+            max_skips = max(0, int(self.cfg.get("max_unchanged_skips", 2)))
+        except (TypeError, ValueError):
+            max_skips = 2
+        if consecutive_skips >= max_skips:
+            return False
+        raw_pct = getattr(frame, "dirty_pct", None)
+        if raw_pct is None:
+            return False
+        try:
+            dirty_pct = float(raw_pct)
+        except (TypeError, ValueError):
+            return False
+        return 0.0 <= dirty_pct < DIRTY_SKIP_THRESHOLD_PCT
+
     def _run_loop(
         self,
         run_id: Optional[int] = None,
@@ -1778,6 +2260,7 @@ class AwdiveEngine:
         if stop_ev is None:
             stop_ev = self._stop_ev
         max_steps = max(1, min(40, int(self.cfg.get("max_steps") or 18)))
+        consecutive_unchanged_skips = 0
         try:
             self.input.connect()
             self.input.reset_takeover()
@@ -1809,6 +2292,28 @@ class AwdiveEngine:
                     if self._is_run_current(run_id, stop_ev):
                         self.stop(reason="Screen capture unavailable")
                     return
+
+                if self._should_skip_unchanged_frame(
+                    frame,
+                    step=self._step,
+                    steer_notes=steer,
+                    consecutive_skips=consecutive_unchanged_skips,
+                ):
+                    consecutive_unchanged_skips += 1
+                    with self._lock:
+                        if stop_ev.is_set() or run_id != self._run_id:
+                            return
+                        self._unchanged_skips += 1
+                        dp = float(getattr(frame, "dirty_pct", 0.0) or 0.0)
+                        self._status_text = f"Settling · screen unchanged ({dp:.1f}%)"
+                    self._emit_state()
+                    settle_s = float(
+                        self.cfg.get("unchanged_settle_s")
+                        or (0.18 if self.cfg.get("speed_tier") == "fastest" else 0.30)
+                    )
+                    stop_ev.wait(max(0.01, settle_s))
+                    continue
+                consecutive_unchanged_skips = 0
 
                 plan = self._call_vision_model(frame, goal_snapshot, steer, run_id=run_id, stop_ev=stop_ev)
                 if not self._is_run_current(run_id, stop_ev):

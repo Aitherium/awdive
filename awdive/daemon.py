@@ -9,9 +9,10 @@ import signal
 import socket
 import threading
 import time
+import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from . import __version__
 from . import overlay_hud as _overlay_hud
@@ -31,6 +32,7 @@ from .config import (
     load_os_theme,
     save_config,
 )
+from .omnivision_neurons import OmniVisionNeuronBridge
 from .sandbox_dive import SandboxManager
 from .voice_io import VoiceIO
 from .wayland_input import (
@@ -87,11 +89,82 @@ class AwdiveDaemon:
         self._apply_stream_controls()
         self.sandbox = SandboxManager()
         self._sandbox_auto_owned = False
+        self.bridge = OmniVisionNeuronBridge()
+        self._last_bridge_sig: Optional[Tuple[str, bool, Any, str]] = None
         self.overlay: Optional[Any] = None
         self.hud: Optional[AwdiveHudWindow] = None
         self._http_server: Optional[ThreadingHTTPServer] = None
         self._sock_server: Optional[socket.socket] = None
         self._stop = threading.Event()
+
+    def _get_bridge(self) -> OmniVisionNeuronBridge:
+        br = getattr(self, "bridge", None)
+        if br is None:
+            br = OmniVisionNeuronBridge()
+            self.bridge = br
+        return br
+
+    def _maybe_bridge(self) -> Optional[OmniVisionNeuronBridge]:
+        return getattr(self, "bridge", None)
+
+    def _emit_state_telemetry(self, st: Dict[str, Any]) -> None:
+        bridge = self._maybe_bridge()
+        if bridge is None or not isinstance(st, dict):
+            return
+        phase = str(st.get("phase") or "idle").strip().lower()
+        mode = str(st.get("mode") or self.cfg.get("mode") or "drive").strip().lower()
+        paused = bool(st.get("paused_takeover"))
+        goal = str(st.get("goal") or "").strip()
+        last_action = str(st.get("last_action") or "").strip()
+        step = st.get("step")
+        sig = (phase, paused, step, last_action)
+        if getattr(self, "_last_bridge_sig", None) == sig:
+            return
+        self._last_bridge_sig = sig
+
+        if paused or phase == "paused_takeover":
+            detail = f"Takeover pause ({mode}): {goal[:90]}" if goal else f"Takeover pause ({mode})"
+            bridge.emit_neuron_pulse_async("safety", "decision_gate", 0.95, detail)
+            bridge.emit_omnivision_observation_async(
+                "takeover",
+                detail,
+                {"mode": mode, "step": step},
+            )
+            return
+
+        if phase in ("seeing", "capturing", "observing", "perceiving"):
+            detail = f"Seeing ({mode}, step {step}): {goal[:90]}" if goal else f"Seeing ({mode})"
+            bridge.emit_neuron_pulse_async("vision", "window_context", 0.75, detail)
+        elif phase in ("thinking", "planning", "grounding"):
+            detail = f"Planning ({mode}, step {step}): {goal[:90]}" if goal else f"Planning ({mode})"
+            bridge.emit_neuron_pulse_async("executive", "intent_effort", 0.8, detail)
+        elif phase in ("acting", "driving", "executing", "clicking", "typing"):
+            act_txt = last_action or goal[:90]
+            detail = f"Acting ({mode}): {act_txt}" if act_txt else f"Acting ({mode})"
+            bridge.emit_neuron_pulse_async("motor", "skill_adapter", 0.9, detail)
+        elif phase in ("listening", "voice", "hearing"):
+            detail = f"Listening: {goal[:90]}" if goal else "Voice listening"
+            bridge.emit_neuron_pulse_async("voice", "fairy_voice", 0.85, detail)
+        elif phase in ("confirming", "awaiting_confirm", "guardrail"):
+            detail = f"Guardrail confirmation: {(last_action or goal)[:90]}"
+            bridge.emit_neuron_pulse_async("safety", "decision_gate", 1.0, detail)
+        elif phase == "done":
+            detail = f"Completed ({mode}): {goal[:90]}" if goal else f"Task completed ({mode})"
+            bridge.emit_neuron_pulse_async("executive", "aither", 0.85, detail)
+            bridge.emit_omnivision_observation_async(
+                "task_done",
+                detail,
+                {"mode": mode, "step": step},
+            )
+        elif phase == "error":
+            err_txt = str(st.get("error") or goal or "engine error")[:100]
+            detail = f"Error ({mode}): {err_txt}"
+            bridge.emit_neuron_pulse_async("safety", "decision_gate", 0.7, detail)
+            bridge.emit_omnivision_observation_async(
+                "error",
+                detail,
+                {"mode": mode, "step": step},
+            )
 
     def _get_sandbox(self) -> SandboxManager:
         sb = getattr(self, "sandbox", None)
@@ -272,6 +345,7 @@ class AwdiveDaemon:
 
     def _on_engine_state(self, st: Dict[str, Any]) -> bool:
         self._sync_drive_submap(st)
+        self._emit_state_telemetry(st)
         if not bool(st.get("active")):
             self._stop_barge_in_watch()
         if self.hud:
@@ -283,6 +357,25 @@ class AwdiveDaemon:
     def _on_annotations(self, shapes: List[Dict[str, Any]]) -> bool:
         if self.overlay:
             self.overlay.set_annotations(shapes)
+        bridge = self._maybe_bridge()
+        if bridge is not None and shapes:
+            labels = [
+                str(s.get("label") or s.get("text") or s.get("type") or "").strip()
+                for s in shapes
+                if isinstance(s, dict)
+            ]
+            labels = [lb for lb in labels if lb][:4]
+            summary = (
+                f"Annotated {len(shapes)} overlay target(s): {', '.join(labels)}"
+                if labels
+                else f"Annotated {len(shapes)} overlay target(s)"
+            )
+            bridge.emit_neuron_pulse_async("vision", "iris", 0.8, summary)
+            bridge.emit_omnivision_observation_async(
+                "annotation",
+                summary,
+                {"count": len(shapes), "labels": labels},
+            )
         return False
 
     def _on_ripple(self, lx: int, ly: int, label: str) -> bool:
@@ -298,6 +391,18 @@ class AwdiveDaemon:
     def _on_confirm(self, info: Optional[Dict[str, Any]]) -> bool:
         if self.hud:
             self.hud.set_confirmation(info)
+        bridge = self._maybe_bridge()
+        if bridge is not None and isinstance(info, dict):
+            reason = str(
+                info.get("reason") or info.get("label") or info.get("action") or "high-risk action"
+            ).strip()
+            detail = f"High-risk confirmation: {reason[:120]}"
+            bridge.emit_neuron_pulse_async("safety", "decision_gate", 1.0, detail)
+            bridge.emit_omnivision_observation_async(
+                "guardrail",
+                detail,
+                {"high_risk": True, "reason": reason[:160]},
+            )
         return False
 
     def _handle_submit(self, text: str) -> None:
@@ -356,6 +461,9 @@ class AwdiveDaemon:
             pass
 
         self.voice.start_listening(**listen_kwargs)
+        bridge = self._maybe_bridge()
+        if bridge is not None:
+            bridge.emit_neuron_pulse_async("voice", "fairy_voice", 0.85, "Voice listening started")
 
     def _set_mic_ui(self, listening: bool, lv: float) -> bool:
         if self.hud:
@@ -365,6 +473,9 @@ class AwdiveDaemon:
     def _on_voice_transcript(self, txt: str) -> bool:
         if self.hud:
             self.hud._status_lbl.set_text(f"Heard: {txt[:70]}")
+        bridge = self._maybe_bridge()
+        if bridge is not None and txt:
+            bridge.emit_neuron_pulse_async("voice", "fairy_voice", 0.9, f"Voice command: {txt[:90]}")
         self.engine.start_task(txt)
         return False
 
@@ -448,6 +559,9 @@ class AwdiveDaemon:
                 self._last_esc_ts = ts
 
         if is_double:
+            bridge = self._maybe_bridge()
+            if bridge is not None:
+                bridge.emit_neuron_pulse_async("safety", "decision_gate", 0.95, "Aborted by Esc×2")
             try:
                 self._handle_stop(reason="Aborted by Esc×2")
             finally:
@@ -524,6 +638,52 @@ class AwdiveDaemon:
         self._handle_settings_change({"scope_window": target})
         return {"ok": True, "action": "scope", "scope_window": str(self.cfg.get("scope_window") or "")}
 
+    def _handle_omnivision(self, cmd: Dict[str, Any]) -> Dict[str, Any]:
+        bridge = self._get_bridge()
+        is_push = bool(
+            cmd.get("push")
+            or cmd.get("op") == "push"
+            or "summary" in cmd
+            or "observation" in cmd
+        )
+        if is_push:
+            kind = str(cmd.get("kind") or "observation")
+            summary = str(cmd.get("summary") or cmd.get("observation") or "").strip()
+            meta = cmd.get("meta") if isinstance(cmd.get("meta"), dict) else None
+            res = bridge.emit_omnivision_observation(kind, summary, meta)
+            return {"action": "omnivision", "op": "push", **res}
+        try:
+            limit = int(cmd.get("limit") or 5)
+        except (TypeError, ValueError):
+            limit = 5
+        res = bridge.read_omnivision_context(limit=limit)
+        return {"action": "omnivision", "op": "read", **res}
+
+    def _handle_swarm(self, cmd: Dict[str, Any]) -> Dict[str, Any]:
+        goal = str(cmd.get("goal") or cmd.get("prompt") or cmd.get("message") or "").strip()
+        if not goal:
+            return {"ok": False, "action": "swarm", "error": "goal required"}
+        bridge = self._get_bridge()
+        ctx = dict(cmd.get("context")) if isinstance(cmd.get("context"), dict) else {}
+        if _parse_bool(cmd.get("include_omnivision"), True) and "omnivision_latest" not in ctx:
+            try:
+                ov = bridge.read_omnivision_context(limit=1)
+                latest = ov.get("latest") if isinstance(ov, dict) else None
+                if isinstance(latest, dict) and latest.get("observation"):
+                    ctx["omnivision_latest"] = str(latest.get("observation"))[:220]
+            except Exception:
+                pass
+        res = bridge.dispatch_neuron_swarm(
+            goal,
+            context=ctx or None,
+            route=str(cmd.get("route") or "auto"),
+            spirit=cmd.get("spirit"),
+            mode=cmd.get("mode"),
+            session_id=cmd.get("session_id"),
+            timeout_s=cmd.get("timeout_s"),
+        )
+        return {"action": "swarm", **res}
+
     def _handle_sandbox(self, cmd: Dict[str, Any]) -> Dict[str, Any]:
         sb = self._get_sandbox()
         op = str(
@@ -583,6 +743,12 @@ class AwdiveDaemon:
 
         if action == "status":
             st = self.engine.get_status()
+            bridge = self._maybe_bridge()
+            integ_summary = (
+                bridge.status_summary()
+                if bridge is not None
+                else self._get_bridge().status_summary(refresh_if_stale_s=0.0)
+            )
             st.update({
                 "ok": True,
                 "version": __version__,
@@ -598,9 +764,32 @@ class AwdiveDaemon:
                 "scope_window": str(self.cfg.get("scope_window") or ""),
                 "submap_active": self.submap_active,
                 "sandbox_active": self._is_sandbox_active(),
+                "integrations": integ_summary,
                 "config": dict(self.cfg),
             })
             return st
+
+        if action == "integrations":
+            return {"action": "integrations", **self._get_bridge().probe_integrations()}
+
+        if action == "omnivision":
+            return self._handle_omnivision(cmd)
+
+        if action == "swarm":
+            return self._handle_swarm(cmd)
+
+        if action == "pulse":
+            try:
+                intensity = float(cmd.get("intensity")) if cmd.get("intensity") is not None else 0.8
+            except (TypeError, ValueError):
+                intensity = 0.8
+            res = self._get_bridge().emit_neuron_pulse(
+                str(cmd.get("pillar") or "executive"),
+                str(cmd.get("neuron") or "aither"),
+                intensity,
+                str(cmd.get("detail") or ""),
+            )
+            return {"action": "pulse", **res}
 
         if action in ("sync-theme", "sync_theme", "reload-theme", "reload_theme"):
             t = self._reload_os_theme()
@@ -813,6 +1002,16 @@ class AwdiveDaemon:
                     self._send(200, daemon.dispatch_command({"action": "privacy"}))
                 elif p == "/scope":
                     self._send(200, daemon.dispatch_command({"action": "scope"}))
+                elif p == "/integrations":
+                    self._send(200, daemon.dispatch_command({"action": "integrations"}))
+                elif p == "/omnivision":
+                    qs = urllib.parse.parse_qs(query)
+                    raw_lim = (qs.get("limit") or ["5"])[0]
+                    try:
+                        lim = int(raw_lim)
+                    except ValueError:
+                        lim = 5
+                    self._send(200, daemon.dispatch_command({"action": "omnivision", "limit": lim}))
                 elif p == "/sandbox" or p.startswith("/sandbox/"):
                     sub_op = p.split("/", 2)[2] if p.startswith("/sandbox/") else ""
                     if not sub_op and "op=probe" in query:
@@ -837,6 +1036,11 @@ class AwdiveDaemon:
                     sub_op = p.split("/", 1)[1].strip("/")
                     data["action"] = "sandbox"
                     data.setdefault("op", sub_op)
+                elif p == "omnivision":
+                    data["action"] = "omnivision"
+                    data["push"] = True
+                elif p == "swarm":
+                    data["action"] = "swarm"
                 else:
                     action = p or str(data.get("action") or "status")
                     if action == "settings" and "updates" not in data:
@@ -863,6 +1067,10 @@ class AwdiveDaemon:
             self._build_ui()
             self._start_unix_socket()
             self._start_http_server()
+            bridge = self._maybe_bridge()
+            if bridge is not None:
+                bridge.probe_integrations_async()
+                bridge.emit_neuron_pulse_async("executive", "aither", 0.5, "awdive daemon ready")
 
         app.connect("activate", _on_activate)
 
@@ -874,6 +1082,9 @@ class AwdiveDaemon:
                 self.voice.stop_speaking()
                 self.engine.stop(reason="Daemon shutdown")
                 self._get_sandbox().cleanup_all()
+                bridge = self._maybe_bridge()
+                if bridge is not None:
+                    bridge.close()
             finally:
                 self._reset_drive_submap(force=True)
             if self._http_server:

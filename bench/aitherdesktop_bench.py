@@ -721,10 +721,29 @@ def render_markdown_table(report: Dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _load_osworld_lite_module() -> Any:
+    """Load sibling bench/osworld_lite.py dynamically for --suite osworld-lite."""
+    import importlib.util
+
+    osw_path = Path(__file__).resolve().parent / "osworld_lite.py"
+    spec = importlib.util.spec_from_file_location("awdive_osworld_lite_suite", str(osw_path))
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Unable to load OSWorld-Lite suite from {osw_path}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     p = argparse.ArgumentParser(
         prog="aitherdesktop_bench",
-        description="Reproducible local benchmark harness for awdive v1.2",
+        description="Reproducible local benchmark harness for awdive (AitherDesktop + OSWorld-Lite)",
+    )
+    p.add_argument(
+        "--suite",
+        choices=("aitherdesktop", "osworld-lite"),
+        default="aitherdesktop",
+        help="Benchmark suite to execute (default: aitherdesktop; use osworld-lite for 10-task Wayland suite)",
     )
     p.add_argument("--json", dest="json_out", default="", help="Write full JSON report to path")
     p.add_argument("--md", dest="md_out", default="", help="Write Markdown table to path")
@@ -733,6 +752,21 @@ def main(argv: Optional[List[str]] = None) -> int:
     p.add_argument("--frames", type=int, default=5, help="Number of capture frames for median (default: 5)")
     p.add_argument("--json-only", action="store_true", help="Print only JSON summary to stdout")
     args = p.parse_args(argv)
+
+    if args.suite == "osworld-lite":
+        osw = _load_osworld_lite_module()
+        fwd: List[str] = ["--frames", str(max(1, int(args.frames)))]
+        if args.offline:
+            fwd.append("--offline")
+        if args.live_guide:
+            fwd.append("--live-guide")
+        if args.json_out:
+            fwd.extend(["--json", str(args.json_out)])
+        if args.md_out:
+            fwd.extend(["--md", str(args.md_out)])
+        if args.json_only:
+            fwd.append("--json-only")
+        return int(osw.main(fwd))
 
     report = run_benchmark_suite(
         offline=bool(args.offline),

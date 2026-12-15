@@ -1,0 +1,952 @@
+"""OmniVision + Neuron Swarms (Six Pillars) bidirectional integration bridge for awdive.
+
+Connects awdive to the live local OS intelligence stack using real discovered routes:
+  - OmniVision (`awnix-vision`):
+      * Observations JSONL: `${XDG_STATE_HOME:-~/.local/state}/awnix/vision/observations.jsonl`
+      * Live watch state:   `${XDG_RUNTIME_DIR:-/tmp}/awnix-vision/state.json`
+  - Context Event Bus (`awnix-contextd`, default `http://127.0.0.1:9447`):
+      * `GET  /health`
+      * `GET  /context`
+      * `POST /event`  (`{type, payload, source}`)
+  - Mission Control / Six Pillars / Active Neurons (`awnix-mission-control`, default `http://127.0.0.1:9446`):
+      * `GET  /health`
+      * `GET  /api/cognitive/state`
+      * `POST /api/cognitive/event`  (`{kind, pillar, neuron, intensity, detail, source}`)
+      * `POST /a2a`  (JSON-RPC 2.0 `message/send` multi-spirit Neuron Swarm dispatch)
+  - Local Persistent Agent Spine (`awsh-agent`, default `http://127.0.0.1:10001`):
+      * `GET  /health`
+      * `POST /chat`  (`{message, session_id}` with `X-Aither-Local-Token` when daemon-token exists)
+  - Desktop Avatar / Fairy Bridge (`awdesk`, default `http://127.0.0.1:47931`):
+      * `GET  /health`
+      * `POST /events`  (`{type: "state", state: {phase, activity, ...}}`)
+
+All endpoints and paths are 100% configurable via environment variables or constructor
+arguments, fail soft with short timeouts, and never block the GTK4 main loop.
+"""
+from __future__ import annotations
+
+import concurrent.futures
+import datetime as _dt
+import json
+import os
+import re
+import shutil
+import threading
+import time
+import urllib.error
+import urllib.request
+import uuid
+from pathlib import Path
+from typing import Any, Dict, List, Mapping, Optional, Tuple
+
+DEFAULT_CONTEXTD_URL = "http://127.0.0.1:9447"
+DEFAULT_MISSION_CONTROL_URL = "http://127.0.0.1:9446"
+DEFAULT_AGENT_URL = "http://127.0.0.1:10001"
+DEFAULT_AWDESK_URL = "http://127.0.0.1:47931"
+
+# Canonical mapping from awdive functional domains / pillars to Six Pillars + Active Neurons
+# in awnix-mission-control's CognitiveSpine (`SYSTEM_NEURONS` + `SPIRIT_NEURONS`).
+PILLAR_MAP: Dict[str, Tuple[str, str]] = {
+    "vision": ("P1", "window_context"),
+    "perception": ("P1", "window_context"),
+    "p1": ("P1", "window_context"),
+    "context": ("P2", "context_curator"),
+    "memory": ("P2", "kv_prefix"),
+    "p2": ("P2", "kv_prefix"),
+    "swarm": ("P3", "mcts_router"),
+    "routing": ("P3", "mcts_router"),
+    "p3": ("P3", "mcts_router"),
+    "voice": ("P4", "fairy_voice"),
+    "executive": ("P4", "aither"),
+    "orchestrator": ("P4", "aither"),
+    "p4": ("P4", "aither"),
+    "motor": ("P5", "skill_adapter"),
+    "action": ("P5", "skill_adapter"),
+    "annotation": ("P5", "iris"),
+    "p5": ("P5", "skill_adapter"),
+    "safety": ("P6", "decision_gate"),
+    "guardrail": ("P6", "decision_gate"),
+    "takeover": ("P6", "decision_gate"),
+    "p6": ("P6", "decision_gate"),
+}
+
+KNOWN_SPINE_NEURONS: frozenset[str] = frozenset(
+    {
+        # System neurons
+        "window_context",
+        "intent_effort",
+        "kv_prefix",
+        "context_curator",
+        "mcts_router",
+        "skill_adapter",
+        "fairy_voice",
+        "mesh_health",
+        "decision_gate",
+        # Spirit neurons
+        "aither",
+        "atlas",
+        "demiurge",
+        "lyra",
+        "iris",
+        "vera",
+        "saga",
+        "hera",
+    }
+)
+
+NEURON_ALIASES: Dict[str, str] = {
+    "vision": "window_context",
+    "screen": "window_context",
+    "omnivision": "window_context",
+    "annotate": "iris",
+    "overlay": "iris",
+    "motor": "skill_adapter",
+    "pointer": "skill_adapter",
+    "keyboard": "skill_adapter",
+    "input": "skill_adapter",
+    "voice": "fairy_voice",
+    "mic": "fairy_voice",
+    "stt": "fairy_voice",
+    "tts": "fairy_voice",
+    "safety": "decision_gate",
+    "guardrail": "decision_gate",
+    "takeover": "decision_gate",
+    "executive": "aither",
+    "planner": "intent_effort",
+    "swarm": "mcts_router",
+}
+
+_KIND_RE = re.compile(r"[^a-zA-Z0-9_.-]+")
+
+
+def _utc_iso(ts: Optional[float] = None) -> str:
+    dt = _dt.datetime.fromtimestamp(time.time() if ts is None else float(ts), tz=_dt.timezone.utc)
+    return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _normalize_url(raw: Optional[str], default: str) -> str:
+    val = default if raw is None else str(raw).strip()
+    if not val or val.lower() in ("off", "none", "disabled", "0", "false"):
+        return ""
+    return val.rstrip("/")
+
+
+def _default_observations_path() -> Path:
+    env_p = os.environ.get("AWDIVE_OMNIVISION_LOG", "").strip()
+    if env_p:
+        return Path(env_p).expanduser()
+    xdg_state = os.environ.get("XDG_STATE_HOME", "").strip()
+    base = Path(xdg_state).expanduser() if xdg_state else (Path.home() / ".local" / "state")
+    return base / "awnix" / "vision" / "observations.jsonl"
+
+
+def _default_state_path() -> Path:
+    env_p = os.environ.get("AWDIVE_OMNIVISION_STATE", "").strip()
+    if env_p:
+        return Path(env_p).expanduser()
+    rt = os.environ.get("XDG_RUNTIME_DIR", "").strip() or "/tmp"
+    return Path(rt) / "awnix-vision" / "state.json"
+
+
+def _default_daemon_token_path() -> Path:
+    env_p = os.environ.get("AWDIVE_DAEMON_TOKEN_PATH", "").strip()
+    if env_p:
+        return Path(env_p).expanduser()
+    return Path.home() / ".aither" / "daemon-token"
+
+
+def _clean_kind(kind: str) -> str:
+    cleaned = _KIND_RE.sub("_", str(kind or "observation").strip().lower()).strip("._-")
+    return cleaned or "observation"
+
+
+def _resolve_pillar_neuron(pillar: str, neuron: str) -> Tuple[str, str]:
+    p_key = str(pillar or "executive").strip().lower()
+    canonical_pillar, default_neuron = PILLAR_MAP.get(p_key, ("P4", "aither"))
+    n_key = str(neuron or "").strip().lower()
+    if n_key in KNOWN_SPINE_NEURONS:
+        return canonical_pillar, n_key
+    if n_key in NEURON_ALIASES:
+        return canonical_pillar, NEURON_ALIASES[n_key]
+    return canonical_pillar, default_neuron
+
+
+def _map_awdesk_state(pillar: str, neuron: str, intensity: float) -> Tuple[str, str]:
+    p_key = str(pillar or "").strip().lower()
+    n_key = str(neuron or "").strip().lower()
+    if p_key in ("voice", "stt", "tts") or n_key in ("fairy_voice", "voice", "mic"):
+        return ("active", "listening") if intensity > 0.05 else ("inactive", "idle")
+    if p_key in ("safety", "guardrail", "takeover") or n_key in ("decision_gate", "takeover"):
+        return ("inactive", "idle")
+    if intensity <= 0.05:
+        return ("inactive", "idle")
+    return ("active", "idle")
+
+
+def _extract_a2a_reply(resp: Mapping[str, Any]) -> str:
+    result = resp.get("result")
+    if not isinstance(result, Mapping):
+        return ""
+    status = result.get("status")
+    if isinstance(status, Mapping):
+        msg = status.get("message")
+        if isinstance(msg, Mapping):
+            parts = msg.get("parts")
+            if isinstance(parts, list):
+                chunks = [
+                    str(p.get("text") or "").strip()
+                    for p in parts
+                    if isinstance(p, Mapping) and str(p.get("text") or "").strip()
+                ]
+                if chunks:
+                    return "\n".join(chunks)
+    artifacts = result.get("artifacts")
+    if isinstance(artifacts, list):
+        for art in artifacts:
+            if not isinstance(art, Mapping):
+                continue
+            parts = art.get("parts")
+            if isinstance(parts, list):
+                chunks = [
+                    str(p.get("text") or "").strip()
+                    for p in parts
+                    if isinstance(p, Mapping) and str(p.get("text") or "").strip()
+                ]
+                if chunks:
+                    return "\n".join(chunks)
+    return ""
+
+
+class OmniVisionNeuronBridge:
+    """Bidirectional bridge between awdive, OmniVision, contextd, Six Pillars & Neuron Swarms."""
+
+    def __init__(
+        self,
+        *,
+        contextd_url: Optional[str] = None,
+        mission_control_url: Optional[str] = None,
+        agent_url: Optional[str] = None,
+        awdesk_url: Optional[str] = None,
+        observations_path: Optional[Path] = None,
+        state_path: Optional[Path] = None,
+        daemon_token_path: Optional[Path] = None,
+        http_timeout_s: float = 0.8,
+        swarm_timeout_s: float = 35.0,
+    ) -> None:
+        self.contextd_url = _normalize_url(
+            os.environ.get("AWDIVE_CONTEXTD_URL") if contextd_url is None else contextd_url,
+            DEFAULT_CONTEXTD_URL,
+        )
+        self.mission_control_url = _normalize_url(
+            os.environ.get("AWDIVE_MISSION_CONTROL_URL") if mission_control_url is None else mission_control_url,
+            DEFAULT_MISSION_CONTROL_URL,
+        )
+        self.agent_url = _normalize_url(
+            os.environ.get("AWDIVE_AGENT_URL") if agent_url is None else agent_url,
+            DEFAULT_AGENT_URL,
+        )
+        env_desk = os.environ.get("AWDIVE_AWDESK_URL")
+        if env_desk is None:
+            env_desk = os.environ.get("AWDESK_URL")
+        self.awdesk_url = _normalize_url(
+            env_desk if awdesk_url is None else awdesk_url,
+            DEFAULT_AWDESK_URL,
+        )
+        self.observations_path = (
+            Path(observations_path).expanduser() if observations_path is not None else _default_observations_path()
+        )
+        self.state_path = Path(state_path).expanduser() if state_path is not None else _default_state_path()
+        self.daemon_token_path = (
+            Path(daemon_token_path).expanduser() if daemon_token_path is not None else _default_daemon_token_path()
+        )
+        self.http_timeout_s = max(0.15, float(http_timeout_s))
+        self.swarm_timeout_s = max(1.0, float(swarm_timeout_s))
+
+        self._file_lock = threading.Lock()
+        self._stats_lock = threading.Lock()
+        self._pulses_emitted = 0
+        self._observations_emitted = 0
+        self._swarm_dispatches = 0
+        self._last_pulse: Optional[Dict[str, Any]] = None
+        self._last_probe: Optional[Dict[str, Any]] = None
+        self._last_probe_ts = 0.0
+        self._inflight_async = 0
+        self._max_async_backlog = 32
+        self._executor = concurrent.futures.ThreadPoolExecutor(
+            max_workers=2,
+            thread_name_prefix="awdive-bridge",
+        )
+
+    def close(self) -> None:
+        try:
+            self._executor.shutdown(wait=False, cancel_futures=True)
+        except Exception:
+            pass
+
+    def _read_daemon_token(self) -> str:
+        env_tok = os.environ.get("AWDIVE_DAEMON_TOKEN", "").strip()
+        if env_tok:
+            return env_tok
+        try:
+            if self.daemon_token_path.is_file():
+                return self.daemon_token_path.read_text(encoding="utf-8", errors="ignore").strip()
+        except OSError:
+            pass
+        return ""
+
+    def _http_json(
+        self,
+        method: str,
+        url: str,
+        payload: Optional[Dict[str, Any]] = None,
+        *,
+        headers: Optional[Dict[str, str]] = None,
+        timeout_s: Optional[float] = None,
+    ) -> Tuple[bool, int, Any, str]:
+        """Fail-soft stdlib HTTP JSON request returning (ok, status_code, body, error)."""
+        if not url:
+            return False, 0, None, "disabled"
+        req_headers: Dict[str, str] = {
+            "Accept": "application/json",
+            "User-Agent": "awdive-bridge/2.0",
+        }
+        if headers:
+            req_headers.update(headers)
+        data: Optional[bytes] = None
+        if payload is not None:
+            data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            req_headers.setdefault("Content-Type", "application/json")
+        timeout = self.http_timeout_s if timeout_s is None else float(timeout_s)
+        req = urllib.request.Request(url, data=data, headers=req_headers, method=method.upper())
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                code = int(getattr(resp, "status", 200) or 200)
+                raw = resp.read().decode("utf-8", errors="replace").strip()
+                if not raw:
+                    return 200 <= code < 300, code, {}, ""
+                try:
+                    return 200 <= code < 300, code, json.loads(raw), ""
+                except ValueError:
+                    return 200 <= code < 300, code, {"raw": raw}, ""
+        except urllib.error.HTTPError as exc:
+            code = int(getattr(exc, "code", 0) or 0)
+            detail = ""
+            try:
+                detail = exc.read().decode("utf-8", errors="replace")[:240]
+            except Exception:
+                pass
+            return False, code, None, f"HTTP {code}: {detail or exc.reason}"
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+            return False, 0, None, str(exc)
+
+    def _submit_async(self, fn: Any, *args: Any, **kwargs: Any) -> bool:
+        with self._stats_lock:
+            if self._inflight_async >= self._max_async_backlog:
+                return False
+            self._inflight_async += 1
+
+        def _wrapped() -> None:
+            try:
+                fn(*args, **kwargs)
+            except Exception:
+                pass
+            finally:
+                with self._stats_lock:
+                    self._inflight_async = max(0, self._inflight_async - 1)
+
+        try:
+            self._executor.submit(_wrapped)
+            return True
+        except RuntimeError:
+            with self._stats_lock:
+                self._inflight_async = max(0, self._inflight_async - 1)
+            return False
+
+    # ------------------------------------------------------------------ OmniVision
+
+    def read_omnivision_context(self, limit: int = 5) -> Dict[str, Any]:
+        """Read recent observations from OmniVision JSONL + live watch state.json."""
+        cap = max(1, min(int(limit or 5), 200))
+        observations: List[Dict[str, Any]] = []
+        total_lines = 0
+        obs_exists = False
+        obs_error = ""
+
+        try:
+            if self.observations_path.is_file():
+                obs_exists = True
+                raw_lines = self.observations_path.read_text(encoding="utf-8", errors="replace").splitlines()
+                valid_entries: List[Dict[str, Any]] = []
+                for line in raw_lines:
+                    s = line.strip()
+                    if not s:
+                        continue
+                    total_lines += 1
+                    try:
+                        parsed = json.loads(s)
+                        if isinstance(parsed, dict):
+                            valid_entries.append(parsed)
+                    except ValueError:
+                        continue
+                observations = valid_entries[-cap:]
+        except OSError as exc:
+            obs_error = str(exc)
+
+        watch_state: Optional[Dict[str, Any]] = None
+        state_exists = False
+        watching = False
+        state_error = ""
+        try:
+            if self.state_path.is_file():
+                state_exists = True
+                parsed_st = json.loads(self.state_path.read_text(encoding="utf-8", errors="replace"))
+                if isinstance(parsed_st, dict):
+                    watch_state = parsed_st
+                    watching = bool(
+                        parsed_st.get("watching")
+                        or parsed_st.get("active")
+                        or str(parsed_st.get("state") or "").lower() in ("watching", "running", "active")
+                    )
+        except (OSError, ValueError) as exc:
+            state_error = str(exc)
+
+        latest = observations[-1] if observations else None
+        return {
+            "ok": True,
+            "observations": observations,
+            "count": len(observations),
+            "total_lines": total_lines,
+            "latest": latest,
+            "observations_exists": obs_exists,
+            "observations_path": str(self.observations_path),
+            "watch_state": watch_state,
+            "state_exists": state_exists,
+            "state_path": str(self.state_path),
+            "watching": watching,
+            **({"observations_error": obs_error} if obs_error else {}),
+            **({"state_error": state_error} if state_error else {}),
+        }
+
+    def emit_omnivision_observation(
+        self,
+        kind: str,
+        summary: str,
+        meta: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Append structured JSONL observation to OmniVision AND post event to awnix-contextd."""
+        clean_k = _clean_kind(kind)
+        clean_summary = " ".join(str(summary or "").split()).strip()
+        if not clean_summary:
+            return {"ok": False, "error": "summary required"}
+        ts_iso = _utc_iso()
+        meta_dict = dict(meta) if isinstance(meta, Mapping) else {}
+        entry: Dict[str, Any] = {
+            "ts": ts_iso,
+            "source": "awdive",
+            "kind": clean_k,
+            "observation": clean_summary[:1000],
+        }
+        if meta_dict:
+            entry["meta"] = meta_dict
+
+        file_ok = False
+        file_error = ""
+        try:
+            with self._file_lock:
+                self.observations_path.parent.mkdir(parents=True, exist_ok=True)
+                with self.observations_path.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+            file_ok = True
+        except OSError as exc:
+            file_error = str(exc)
+
+        event_type = f"awdive.{clean_k}"
+        contextd_ok = False
+        contextd_status = 0
+        contextd_error = ""
+        if self.contextd_url:
+            contextd_ok, contextd_status, _body, contextd_error = self._http_json(
+                "POST",
+                f"{self.contextd_url}/event",
+                {
+                    "type": event_type,
+                    "source": "awdive",
+                    "payload": {
+                        "kind": clean_k,
+                        "summary": clean_summary[:500],
+                        "meta": meta_dict,
+                        "ts": ts_iso,
+                    },
+                },
+            )
+
+        with self._stats_lock:
+            self._observations_emitted += 1
+
+        return {
+            "ok": bool(file_ok or contextd_ok),
+            "event_type": event_type,
+            "entry": entry,
+            "file_ok": file_ok,
+            "contextd_ok": contextd_ok,
+            "contextd_status": contextd_status,
+            **({"file_error": file_error} if file_error else {}),
+            **({"contextd_error": contextd_error} if contextd_error else {}),
+        }
+
+    def emit_omnivision_observation_async(
+        self,
+        kind: str,
+        summary: str,
+        meta: Optional[Dict[str, Any]] = None,
+    ) -> bool:
+        return self._submit_async(self.emit_omnivision_observation, kind, summary, meta)
+
+    # ------------------------------------------------------------------ Neuron Pulses
+
+    def emit_neuron_pulse(
+        self,
+        pillar: str,
+        neuron: str,
+        intensity: float = 0.8,
+        detail: str = "",
+    ) -> Dict[str, Any]:
+        """Emit live neuron pulse into contextd (:9447), Mission Control Six Pillars (:9446), and awdesk (:47931)."""
+        clamped = max(0.0, min(1.0, float(intensity)))
+        clean_pillar = str(pillar or "executive").strip().lower()
+        clean_neuron = str(neuron or clean_pillar).strip().lower()
+        canonical_pillar, spine_neuron = _resolve_pillar_neuron(clean_pillar, clean_neuron)
+        clean_detail = " ".join(str(detail or "").split()).strip()[:220]
+        ts_iso = _utc_iso()
+
+        # 1. awnix-contextd POST /event
+        ctx_ok, ctx_code, _ctx_body, ctx_err = self._http_json(
+            "POST",
+            f"{self.contextd_url}/event" if self.contextd_url else "",
+            {
+                "type": "neuron.pulse",
+                "source": "awdive",
+                "payload": {
+                    "pillar": clean_pillar,
+                    "canonical_pillar": canonical_pillar,
+                    "neuron": clean_neuron,
+                    "spine_neuron": spine_neuron,
+                    "intensity": round(clamped, 3),
+                    "detail": clean_detail,
+                    "ts": ts_iso,
+                },
+            },
+        )
+
+        # 2. Mission Control Six Pillars POST /api/cognitive/event
+        mc_ok, mc_code, _mc_body, mc_err = self._http_json(
+            "POST",
+            f"{self.mission_control_url}/api/cognitive/event" if self.mission_control_url else "",
+            {
+                "kind": "neuron.pulse",
+                "pillar": canonical_pillar,
+                "neuron": spine_neuron,
+                "raw_neuron": clean_neuron,
+                "intensity": round(clamped, 3),
+                "detail": clean_detail or f"awdive {clean_pillar}:{clean_neuron}",
+                "source": "awdive",
+            },
+        )
+
+        # 3. Optional awdesk (:47931) POST /events state sync (best-effort)
+        desk_ok = False
+        desk_code = 0
+        desk_err = ""
+        if self.awdesk_url:
+            phase, activity = _map_awdesk_state(clean_pillar, clean_neuron, clamped)
+            desk_ok, desk_code, _desk_body, desk_err = self._http_json(
+                "POST",
+                f"{self.awdesk_url}/events",
+                {
+                    "type": "state",
+                    "state": {
+                        "phase": phase,
+                        "activity": activity,
+                        "microphoneMuted": False,
+                        "outputMuted": False,
+                    },
+                },
+                timeout_s=min(self.http_timeout_s, 0.4),
+            )
+
+        pulse_rec = {
+            "ts": ts_iso,
+            "pillar": clean_pillar,
+            "canonical_pillar": canonical_pillar,
+            "neuron": clean_neuron,
+            "spine_neuron": spine_neuron,
+            "intensity": round(clamped, 3),
+            "detail": clean_detail,
+        }
+        with self._stats_lock:
+            self._pulses_emitted += 1
+            self._last_pulse = pulse_rec
+
+        return {
+            "ok": bool(ctx_ok or mc_ok or desk_ok),
+            "pulse": pulse_rec,
+            "targets": {
+                "contextd": {"ok": ctx_ok, "status": ctx_code, **({"error": ctx_err} if ctx_err else {})},
+                "mission_control": {"ok": mc_ok, "status": mc_code, **({"error": mc_err} if mc_err else {})},
+                "awdesk": {"ok": desk_ok, "status": desk_code, **({"error": desk_err} if desk_err else {})},
+            },
+        }
+
+    def emit_neuron_pulse_async(
+        self,
+        pillar: str,
+        neuron: str,
+        intensity: float = 0.8,
+        detail: str = "",
+    ) -> bool:
+        return self._submit_async(self.emit_neuron_pulse, pillar, neuron, intensity, detail)
+
+    # ------------------------------------------------------------------ Neuron Swarm Dispatch
+
+    def dispatch_neuron_swarm(
+        self,
+        goal: str,
+        context: Optional[Dict[str, Any]] = None,
+        *,
+        route: str = "auto",
+        spirit: Optional[str] = None,
+        mode: Optional[str] = None,
+        session_id: Optional[str] = None,
+        timeout_s: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Dispatch a complex goal to Mission Control A2A Neuron Swarm (:9446/a2a) or awsh-agent (:10001/chat)."""
+        clean_goal = str(goal or "").strip()
+        if not clean_goal:
+            return {"ok": False, "error": "goal required"}
+
+        t0 = time.monotonic()
+        timeout = self.swarm_timeout_s if timeout_s is None else max(1.0, float(timeout_s))
+        ctx_dict = dict(context) if isinstance(context, Mapping) else {}
+        prompt = clean_goal
+        if ctx_dict:
+            ctx_parts: List[str] = []
+            for k, v in ctx_dict.items():
+                if v is None or v == "" or v == [] or v == {}:
+                    continue
+                val_s = json.dumps(v, ensure_ascii=False) if isinstance(v, (dict, list)) else str(v)
+                ctx_parts.append(f"{k}={val_s[:280]}")
+            if ctx_parts:
+                prompt = f"[awdive context: {'; '.join(ctx_parts[:8])}]\n{clean_goal}"
+
+        # Fire a non-blocking routing pulse into Six Pillars / contextd
+        self.emit_neuron_pulse_async("swarm", "mcts_router", 0.9, f"Swarm dispatch: {clean_goal[:110]}")
+
+        clean_route = str(route or "auto").strip().lower()
+        order: List[str]
+        if clean_route in ("a2a", "mission_control", "mc"):
+            order = ["mission_control_a2a"]
+        elif clean_route in ("agent", "awsh", "awsh-agent"):
+            order = ["awsh_agent"]
+        else:
+            order = ["mission_control_a2a", "awsh_agent"]
+
+        attempts: List[Dict[str, Any]] = []
+        for target in order:
+            if target == "mission_control_a2a" and self.mission_control_url:
+                meta: Dict[str, Any] = {"source": "awdive"}
+                if spirit:
+                    meta["spirit"] = str(spirit).strip().lower()
+                if mode:
+                    meta["mode"] = str(mode).strip().lower()
+                rpc_payload: Dict[str, Any] = {
+                    "jsonrpc": "2.0",
+                    "id": f"awdive-{uuid.uuid4().hex[:10]}",
+                    "method": "message/send",
+                    "params": {
+                        "message": {
+                            "role": "user",
+                            "parts": [{"kind": "text", "text": prompt}],
+                        },
+                        "metadata": meta,
+                    },
+                }
+                ok, code, body, err = self._http_json(
+                    "POST",
+                    f"{self.mission_control_url}/a2a",
+                    rpc_payload,
+                    timeout_s=timeout,
+                )
+                if ok and isinstance(body, dict) and not body.get("error"):
+                    reply = _extract_a2a_reply(body)
+                    res_meta = (
+                        body.get("result", {}).get("metadata", {})
+                        if isinstance(body.get("result"), dict)
+                        else {}
+                    )
+                    if reply:
+                        latency_ms = int((time.monotonic() - t0) * 1000)
+                        with self._stats_lock:
+                            self._swarm_dispatches += 1
+                        self.emit_neuron_pulse_async(
+                            "executive",
+                            "aither",
+                            0.85,
+                            f"Swarm A2A replied ({latency_ms}ms)",
+                        )
+                        return {
+                            "ok": True,
+                            "backend": "mission_control_a2a",
+                            "endpoint": f"{self.mission_control_url}/a2a",
+                            "goal": clean_goal,
+                            "response": reply,
+                            "model": res_meta.get("model", ""),
+                            "node": res_meta.get("node", ""),
+                            "mode": res_meta.get("mode", ""),
+                            "tag": res_meta.get("tag", ""),
+                            "turns": res_meta.get("turns", []),
+                            "latency_ms": latency_ms,
+                        }
+                    err = "empty A2A reply"
+                elif isinstance(body, dict) and body.get("error"):
+                    err = str(body["error"])
+                attempts.append({"backend": "mission_control_a2a", "status": code, "error": err or "failed"})
+
+            elif target == "awsh_agent" and self.agent_url:
+                hdrs: Dict[str, str] = {}
+                tok = self._read_daemon_token()
+                if tok:
+                    hdrs["X-Aither-Local-Token"] = tok
+                chat_payload = {
+                    "message": prompt,
+                    "session_id": str(session_id or "awdive-swarm"),
+                }
+                ok, code, body, err = self._http_json(
+                    "POST",
+                    f"{self.agent_url}/chat",
+                    chat_payload,
+                    headers=hdrs,
+                    timeout_s=timeout,
+                )
+                if ok and isinstance(body, dict):
+                    reply = str(body.get("response") or body.get("reply") or body.get("text") or "").strip()
+                    if reply:
+                        latency_ms = int((time.monotonic() - t0) * 1000)
+                        with self._stats_lock:
+                            self._swarm_dispatches += 1
+                        self.emit_neuron_pulse_async(
+                            "executive",
+                            "aither",
+                            0.85,
+                            f"Swarm agent replied ({latency_ms}ms)",
+                        )
+                        return {
+                            "ok": True,
+                            "backend": "awsh_agent",
+                            "endpoint": f"{self.agent_url}/chat",
+                            "goal": clean_goal,
+                            "response": reply,
+                            "model": str(body.get("model") or ""),
+                            "tool_calls": list(body.get("tool_calls") or []),
+                            "session_id": str(body.get("session_id") or chat_payload["session_id"]),
+                            "latency_ms": latency_ms,
+                        }
+                    err = "empty agent response"
+                attempts.append({"backend": "awsh_agent", "status": code, "error": err or "failed"})
+
+        return {
+            "ok": False,
+            "error": "neuron swarm backends offline or unavailable",
+            "goal": clean_goal,
+            "route": clean_route,
+            "attempts": attempts,
+            "latency_ms": int((time.monotonic() - t0) * 1000),
+        }
+
+    # ------------------------------------------------------------------ Live Probes
+
+    def _probe_omnivision(self) -> Dict[str, Any]:
+        ctx = self.read_omnivision_context(limit=3)
+        cli_path = shutil.which("awnix-vision")
+        online = bool(ctx.get("observations_exists") or ctx.get("state_exists") or cli_path)
+        latest = ctx.get("latest") if isinstance(ctx.get("latest"), dict) else None
+        return {
+            "online": online,
+            "cli_available": bool(cli_path),
+            "observations_exists": bool(ctx.get("observations_exists")),
+            "observations_count": int(ctx.get("total_lines") or 0),
+            "latest_ts": latest.get("ts") if latest else None,
+            "latest_source": latest.get("source") if latest else None,
+            "watching": bool(ctx.get("watching")),
+            "state_exists": bool(ctx.get("state_exists")),
+            "observations_path": str(self.observations_path),
+            "state_path": str(self.state_path),
+        }
+
+    def _probe_contextd(self) -> Dict[str, Any]:
+        if not self.contextd_url:
+            return {"online": False, "url": "", "error": "disabled"}
+        ok, code, health, err = self._http_json("GET", f"{self.contextd_url}/health")
+        if not ok or not isinstance(health, dict):
+            return {"online": False, "url": self.contextd_url, "status": code, "error": err}
+        c_ok, _c_code, ctx, _c_err = self._http_json("GET", f"{self.contextd_url}/context")
+        out: Dict[str, Any] = {
+            "online": True,
+            "url": self.contextd_url,
+            "service": health.get("service", "awnix-contextd"),
+            "uptime_s": health.get("uptime_s"),
+            "subscribers": health.get("subscribers"),
+        }
+        if c_ok and isinstance(ctx, dict):
+            out["active_app"] = ctx.get("active_app")
+            out["workspace"] = ctx.get("workspace")
+            out["mic_busy"] = bool(ctx.get("mic_busy"))
+        return out
+
+    def _probe_mission_control(self) -> Dict[str, Any]:
+        if not self.mission_control_url:
+            return {"online": False, "url": "", "error": "disabled"}
+        ok, code, health, err = self._http_json("GET", f"{self.mission_control_url}/health")
+        if not ok or not isinstance(health, dict):
+            return {"online": False, "url": self.mission_control_url, "status": code, "error": err}
+        out: Dict[str, Any] = {
+            "online": True,
+            "url": self.mission_control_url,
+            "service": health.get("service", "awnix-mission-control"),
+            "mode": health.get("mode"),
+            "endpoints": {
+                "cognitive_state": f"{self.mission_control_url}/api/cognitive/state",
+                "cognitive_event": f"{self.mission_control_url}/api/cognitive/event",
+                "swarm_state": f"{self.mission_control_url}/api/swarm/state",
+                "a2a": f"{self.mission_control_url}/a2a",
+            },
+        }
+        cog_ok, _cog_code, cog, _cog_err = self._http_json("GET", f"{self.mission_control_url}/api/cognitive/state")
+        if cog_ok and isinstance(cog, dict):
+            model_info = cog.get("model") if isinstance(cog.get("model"), dict) else {}
+            pillars = cog.get("pillars") if isinstance(cog.get("pillars"), dict) else {}
+            p1 = pillars.get("p1_intent") if isinstance(pillars.get("p1_intent"), dict) else {}
+            neurons = cog.get("neurons") if isinstance(cog.get("neurons"), list) else []
+            out["model"] = model_info.get("real_gguf") or model_info.get("engine")
+            out["domain"] = p1.get("domain")
+            out["neurons_total"] = len(neurons)
+            out["neurons_hot"] = sum(1 for n in neurons if isinstance(n, dict) and n.get("hot"))
+        return out
+
+    def _probe_agent(self) -> Dict[str, Any]:
+        if not self.agent_url:
+            return {"online": False, "url": "", "error": "disabled"}
+        ok, code, health, err = self._http_json("GET", f"{self.agent_url}/health")
+        token_present = bool(self._read_daemon_token())
+        if not ok or not isinstance(health, dict):
+            return {
+                "online": False,
+                "url": self.agent_url,
+                "status": code,
+                "token_present": token_present,
+                "error": err,
+            }
+        return {
+            "online": True,
+            "url": self.agent_url,
+            "status": health.get("status", "healthy"),
+            "agent": health.get("agent"),
+            "version": health.get("version"),
+            "llm_backend": health.get("llm_backend"),
+            "token_present": token_present,
+        }
+
+    def _probe_awdesk(self) -> Dict[str, Any]:
+        if not self.awdesk_url:
+            return {"online": False, "url": "", "error": "disabled"}
+        ok, code, health, err = self._http_json("GET", f"{self.awdesk_url}/health")
+        if not ok or not isinstance(health, dict):
+            return {"online": False, "url": self.awdesk_url, "status": code, "error": err}
+        last_st = health.get("lastState") if isinstance(health.get("lastState"), dict) else {}
+        return {
+            "online": bool(health.get("ok", True)),
+            "url": self.awdesk_url,
+            "phase": last_st.get("phase"),
+            "activity": last_st.get("activity"),
+        }
+
+    def probe_integrations(self) -> Dict[str, Any]:
+        """Run concurrent live health probes across OmniVision, contextd, Mission Control, awsh-agent, and awdesk."""
+        probes = {
+            "omnivision": self._probe_omnivision,
+            "contextd": self._probe_contextd,
+            "mission_control": self._probe_mission_control,
+            "awsh_agent": self._probe_agent,
+            "awdesk": self._probe_awdesk,
+        }
+        services: Dict[str, Dict[str, Any]] = {}
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(probes)) as pool:
+            futs = {name: pool.submit(fn) for name, fn in probes.items()}
+            for name, fut in futs.items():
+                try:
+                    services[name] = fut.result(timeout=max(1.5, self.http_timeout_s * 3.0))
+                except Exception as exc:
+                    services[name] = {"online": False, "error": str(exc)}
+
+        online_count = sum(1 for svc in services.values() if bool(svc.get("online")))
+        with self._stats_lock:
+            stats = {
+                "pulses_emitted": self._pulses_emitted,
+                "observations_emitted": self._observations_emitted,
+                "swarm_dispatches": self._swarm_dispatches,
+                "last_pulse": dict(self._last_pulse) if isinstance(self._last_pulse, dict) else None,
+            }
+        result: Dict[str, Any] = {
+            "ok": True,
+            "ts": _utc_iso(),
+            "any_online": online_count > 0,
+            "online_count": online_count,
+            "total_services": len(services),
+            "services": services,
+            "stats": stats,
+        }
+        with self._stats_lock:
+            self._last_probe = result
+            self._last_probe_ts = time.time()
+        return result
+
+    def probe_integrations_async(self) -> bool:
+        return self._submit_async(self.probe_integrations)
+
+    def status_summary(self, *, refresh_if_stale_s: float = 30.0) -> Dict[str, Any]:
+        """Fast non-blocking integrations summary for `/status` (never blocks GTK/IPC)."""
+        now = time.time()
+        with self._stats_lock:
+            cached = self._last_probe
+            age = (now - self._last_probe_ts) if self._last_probe_ts > 0.0 else None
+            stats = {
+                "pulses_emitted": self._pulses_emitted,
+                "observations_emitted": self._observations_emitted,
+                "swarm_dispatches": self._swarm_dispatches,
+                "last_pulse": dict(self._last_pulse) if isinstance(self._last_pulse, dict) else None,
+            }
+
+        if refresh_if_stale_s > 0 and (age is None or age > refresh_if_stale_s):
+            self.probe_integrations_async()
+
+        if isinstance(cached, dict):
+            svcs = cached.get("services") if isinstance(cached.get("services"), dict) else {}
+            return {
+                "probed": True,
+                "probe_age_s": round(age, 1) if age is not None else 0.0,
+                "online_count": int(cached.get("online_count") or 0),
+                "total_services": int(cached.get("total_services") or 5),
+                "services_online": {k: bool(v.get("online")) for k, v in svcs.items() if isinstance(v, dict)},
+                "stats": stats,
+            }
+
+        return {
+            "probed": False,
+            "endpoints": {
+                "contextd": self.contextd_url,
+                "mission_control": self.mission_control_url,
+                "awsh_agent": self.agent_url,
+                "awdesk": self.awdesk_url,
+            },
+            "omnivision_log_exists": self.observations_path.is_file(),
+            "stats": stats,
+        }

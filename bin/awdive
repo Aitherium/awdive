@@ -24,6 +24,9 @@ CLI:
   awdive privacy [on|off|toggle]      # get or toggle Privacy Shield masking
   awdive scope [window|active|clear]  # get or set window-scoped capture
   awdive status                       # print live daemon & vision backend status
+  awdive integrations                 # probe OmniVision, contextd, Six Pillars/Neurons, agent & awdesk
+  awdive omnivision [--limit N]       # read (or --push) OmniVision observations & watch state
+  awdive swarm "<goal>"               # hand off complex goals to local Neuron Swarm / A2A / agent
   awdive settings [key=val ...]       # read or persist ~/.config/awnix/awdive.json
   awdive --self-test                  # run live Wayland input, capture, vision & theme checks
 """
@@ -52,6 +55,7 @@ from awdive.config import (
     load_os_theme,
     save_config,
 )
+from awdive.omnivision_neurons import OmniVisionNeuronBridge
 from awdive.sandbox_dive import probe_backends
 from awdive.screen_stream import LiveScreenStream
 from awdive.wayland_input import (
@@ -242,6 +246,18 @@ def main(argv: List[str]) -> int:
     sub.add_parser("sync-theme")
     sub.add_parser("status")
     sub.add_parser("health")
+    sub.add_parser("integrations")
+
+    pov = sub.add_parser("omnivision")
+    pov.add_argument("--limit", type=int, default=5, help="Number of recent observations to read")
+    pov.add_argument("--push", default="", help="Push a structured observation summary into OmniVision + contextd")
+    pov.add_argument("--kind", default="observation", help="Observation kind when using --push")
+
+    psw = sub.add_parser("swarm")
+    psw.add_argument("--route", default="auto", choices=["auto", "a2a", "agent"], help="Preferred Neuron Swarm route")
+    psw.add_argument("--spirit", default=None, help="Optional spirit neuron target for A2A dispatch")
+    psw.add_argument("--mode", default=None, help="Optional A2A mesh routing mode (a2a_mesh|local_5070)")
+    psw.add_argument("goal", nargs="+")
 
     pp = sub.add_parser("privacy")
     pp.add_argument("state", nargs="?", default=None)
@@ -398,6 +414,70 @@ def main(argv: List[str]) -> int:
             res = _send_ipc({"action": "sync-theme"}, timeout=1.0)
         except OSError:
             res = {"ok": True, "action": "sync-theme", "daemon_running": False}
+    elif cmd == "integrations":
+        try:
+            res = _send_ipc({"action": "integrations"}, timeout=4.0)
+            if not res.get("ok") and "unknown action" in str(res.get("error") or ""):
+                res = {"action": "integrations", **OmniVisionNeuronBridge().probe_integrations()}
+        except OSError:
+            res = {"action": "integrations", **OmniVisionNeuronBridge().probe_integrations()}
+    elif cmd == "omnivision":
+        if args.push:
+            ov_payload: Dict[str, Any] = {
+                "action": "omnivision",
+                "push": True,
+                "kind": args.kind,
+                "summary": args.push,
+            }
+        else:
+            ov_payload = {"action": "omnivision", "limit": max(1, int(args.limit))}
+        try:
+            res = _send_ipc(ov_payload, timeout=3.0)
+            if not res.get("ok") and "unknown action" in str(res.get("error") or ""):
+                br = OmniVisionNeuronBridge()
+                if args.push:
+                    res = {"action": "omnivision", "op": "push", **br.emit_omnivision_observation(args.kind, args.push)}
+                else:
+                    res = {"action": "omnivision", "op": "read", **br.read_omnivision_context(limit=max(1, int(args.limit)))}
+        except OSError:
+            br = OmniVisionNeuronBridge()
+            if args.push:
+                res = {"action": "omnivision", "op": "push", **br.emit_omnivision_observation(args.kind, args.push)}
+            else:
+                res = {"action": "omnivision", "op": "read", **br.read_omnivision_context(limit=max(1, int(args.limit)))}
+    elif cmd == "swarm":
+        goal_txt = " ".join(args.goal).strip()
+        sw_payload: Dict[str, Any] = {
+            "action": "swarm",
+            "goal": goal_txt,
+            "route": args.route,
+        }
+        if args.spirit:
+            sw_payload["spirit"] = args.spirit
+        if args.mode:
+            sw_payload["mode"] = args.mode
+        try:
+            res = _send_ipc(sw_payload, timeout=45.0)
+            if not res.get("ok") and "unknown action" in str(res.get("error") or ""):
+                res = {
+                    "action": "swarm",
+                    **OmniVisionNeuronBridge().dispatch_neuron_swarm(
+                        goal_txt,
+                        route=args.route,
+                        spirit=args.spirit,
+                        mode=args.mode,
+                    ),
+                }
+        except OSError:
+            res = {
+                "action": "swarm",
+                **OmniVisionNeuronBridge().dispatch_neuron_swarm(
+                    goal_txt,
+                    route=args.route,
+                    spirit=args.spirit,
+                    mode=args.mode,
+                ),
+            }
     elif cmd in ("status", "health"):
         try:
             res = _send_ipc({"action": cmd})
