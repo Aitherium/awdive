@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "aitherdive"
+version = "1.0.0"
+description = "Sovereign real-time voice & vision desktop computer-use agent for awnix, AitherOS, UprizeOS, and Hyprland Wayland."
+readme = "README.md"
+license = {text = "Apache-2.0"}
+requires-python = ">=3.11"
+authors = [{name = "Aitherium", email = "engineering@aitherium.com"}]
+keywords = ["wayland", "hyprland", "computer-use", "multimodal", "voice", "awnix", "aitheros", "uprizeos"]
+dependencies = [
+    "pillow>=10.0",
+    "numpy>=1.26",
+]
+
+[project.urls]
+Homepage = "https://aitherium.com"
+Repository = "https://github.com/Aitherium/aitherdive"
+
+[tool.setuptools.packages.find]
+include = ["awnix_aitherdive*"]

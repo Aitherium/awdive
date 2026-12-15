@@ -1,0 +1,17 @@
+[Unit]
+Description=AitherOS / UprizeOS / awnix Pre-Warmed AitherDive Real-Time Voice & Vision Desktop Agent (:9452)
+After=graphical-session.target awnix-stt.service
+
+[Service]
+Type=simple
+KillMode=process
+ExecStart=%h/.local/bin/awnix-aitherdive daemon
+Restart=always
+RestartSec=2
+Environment=PYTHONUNBUFFERED=1
+Environment=GDK_DISABLE=vulkan
+Environment=GSK_RENDERER=cairo
+Environment=LD_PRELOAD=/usr/lib64/libgtk4-layer-shell.so.0
+
+[Install]
+WantedBy=default.target
