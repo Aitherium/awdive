@@ -213,6 +213,7 @@ def main(argv: List[str]) -> int:
     sub.add_parser("stop")
     sub.add_parser("clear")
     sub.add_parser("esc-tap")
+    sub.add_parser("sync-theme")
     sub.add_parser("status")
     sub.add_parser("health")
 
@@ -297,6 +298,11 @@ def main(argv: List[str]) -> int:
         else:
             payload["window"] = raw_target
         res = _ensure_daemon_or_send(payload)
+    elif cmd == "sync-theme":
+        try:
+            res = _send_ipc({"action": "sync-theme"}, timeout=1.0)
+        except OSError:
+            res = {"ok": True, "action": "sync-theme", "daemon_running": False}
     elif cmd in ("status", "health"):
         try:
             res = _send_ipc({"action": cmd})

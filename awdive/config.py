@@ -96,10 +96,17 @@ def save_config(cfg: Dict[str, Any], path: Path = AWDIVE_CFG_PATH) -> Dict[str, 
     return merged
 
 
-def load_os_theme(cfg: Dict[str, Any] | None = None) -> Dict[str, Any]:
-    """Load live theme and brand identity from awnix / AitherOS / UprizeOS."""
+def load_os_theme(
+    cfg: Dict[str, Any] | None = None,
+    *,
+    darkglass_path: Path = DARKGLASS_LIVE_PATH,
+    desktop_path: Path = DESKTOP_CFG_PATH,
+) -> Dict[str, Any]:
+    """Load live theme and brand identity from awnix / AitherOS / Zen Mode / UprizeOS."""
     theme: Dict[str, Any] = {
         "preset": "aitheros",
+        "ui_shell": "aitheros",
+        "layout_mode": "command",
         "brand_name": "AitherOS",
         "kicker_brand": "AITHEROS",
         "kicker_glyph": "◆",
@@ -120,8 +127,8 @@ def load_os_theme(cfg: Dict[str, Any] | None = None) -> Dict[str, Any]:
         "radius": 12,
     }
     try:
-        if DARKGLASS_LIVE_PATH.is_file():
-            dg = json.loads(DARKGLASS_LIVE_PATH.read_text(encoding="utf-8", errors="ignore"))
+        if darkglass_path.is_file():
+            dg = json.loads(darkglass_path.read_text(encoding="utf-8", errors="ignore"))
             if isinstance(dg, dict):
                 for k in (
                     "preset", "bg_deep", "bg_base", "bg_surface", "bg_elevated",
@@ -137,17 +144,47 @@ def load_os_theme(cfg: Dict[str, Any] | None = None) -> Dict[str, Any]:
         pass
 
     try:
-        if DESKTOP_CFG_PATH.is_file():
-            dc = json.loads(DESKTOP_CFG_PATH.read_text(encoding="utf-8", errors="ignore"))
+        if desktop_path.is_file():
+            dc = json.loads(desktop_path.read_text(encoding="utf-8", errors="ignore"))
             if isinstance(dc, dict):
-                shell = str(dc.get("ui_shell") or "").lower()
-                if shell == "uprizeos" and theme.get("preset") == "aitheros":
-                    theme["preset"] = "uprizeos"
-                    theme["brand_name"] = "UprizeOS"
-                    theme["kicker_brand"] = "UPRIZEOS"
-                    theme["kicker_glyph"] = "▲"
-                    theme["accent"] = "#10b981"
-                    theme["accent_alt"] = "#f97316"
+                shell = str(dc.get("ui_shell") or "aitheros").strip().lower()
+                if shell not in ("uprizeos", "aitheros"):
+                    shell = "aitheros"
+                theme["ui_shell"] = shell
+
+                lm = str(dc.get("layout_mode") or "").strip().lower()
+                mods = dc.get("modules") if isinstance(dc.get("modules"), dict) else {}
+                is_zen = lm in ("minimal", "zen") or (
+                    not lm
+                    and isinstance(mods, dict)
+                    and not mods.get("left_rail", True)
+                    and not mods.get("mmo_hotbar", True)
+                )
+                theme["layout_mode"] = "zen" if is_zen else "command"
+
+                if shell == "uprizeos":
+                    if theme.get("preset") == "aitheros":
+                        theme["preset"] = "uprizeos"
+                        theme["accent"] = "#10b981"
+                        theme["accent_alt"] = "#f97316"
+                    theme["brand_name"] = "Zen · UprizeOS" if is_zen else "UprizeOS"
+                    theme["kicker_brand"] = "ZEN · UPRIZEOS" if is_zen else "UPRIZEOS"
+                    theme["kicker_glyph"] = "✦" if is_zen else "▲"
+                else:
+                    # Guard against stale uprizeos darkglass-live.json after switching back to AitherOS/Zen
+                    if str(theme.get("preset") or "").lower() == "uprizeos":
+                        theme["preset"] = "aitheros"
+                        theme["accent"] = "#00e5ff"
+                        theme["accent_alt"] = "#38bdf8"
+                    if is_zen:
+                        theme["brand_name"] = "Zen Mode"
+                        theme["kicker_brand"] = "ZEN"
+                        theme["kicker_glyph"] = "✦"
+                    else:
+                        if str(theme.get("kicker_brand") or "").upper() in ("", "UPRIZEOS", "ZEN", "ZEN · UPRIZEOS"):
+                            theme["brand_name"] = "AitherOS"
+                            theme["kicker_brand"] = "AITHEROS"
+                            theme["kicker_glyph"] = "◆"
     except Exception:
         pass
 

@@ -35,6 +35,46 @@ class TestAwdiveCore(unittest.TestCase):
         t = load_os_theme({"overlay_color": "aither"})
         self.assertEqual(t["accent"], "#00e5ff")
 
+    def test_three_ui_modes_theme_sync(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            dg = Path(td) / "darkglass-live.json"
+            dc = Path(td) / "desktop.json"
+
+            # 1. Classic AitherOS
+            dg.write_text(json.dumps({"preset": "aitheros", "accent": "#00e5ff"}), encoding="utf-8")
+            dc.write_text(json.dumps({"ui_shell": "aitheros", "layout_mode": "command"}), encoding="utf-8")
+            t_aither = load_os_theme(darkglass_path=dg, desktop_path=dc)
+            self.assertEqual(t_aither["ui_shell"], "aitheros")
+            self.assertEqual(t_aither["layout_mode"], "command")
+            self.assertEqual(t_aither["kicker_brand"], "AITHEROS")
+            self.assertEqual(t_aither["accent"], "#00e5ff")
+
+            # 2. Zen Mode (keeps active palette, updates kicker to ✦ ZEN)
+            dc.write_text(json.dumps({"ui_shell": "aitheros", "layout_mode": "minimal"}), encoding="utf-8")
+            t_zen = load_os_theme(darkglass_path=dg, desktop_path=dc)
+            self.assertEqual(t_zen["ui_shell"], "aitheros")
+            self.assertEqual(t_zen["layout_mode"], "zen")
+            self.assertEqual(t_zen["kicker_brand"], "ZEN")
+            self.assertEqual(t_zen["kicker_glyph"], "✦")
+
+            # 3. UprizeOS (emerald/orange full OS theme)
+            dg.write_text(json.dumps({"preset": "uprizeos", "accent": "#10b981", "accent_alt": "#f97316"}), encoding="utf-8")
+            dc.write_text(json.dumps({"ui_shell": "uprizeos", "layout_mode": "command"}), encoding="utf-8")
+            t_uprize = load_os_theme(darkglass_path=dg, desktop_path=dc)
+            self.assertEqual(t_uprize["ui_shell"], "uprizeos")
+            self.assertEqual(t_uprize["layout_mode"], "command")
+            self.assertEqual(t_uprize["kicker_brand"], "UPRIZEOS")
+            self.assertEqual(t_uprize["kicker_glyph"], "▲")
+            self.assertEqual(t_uprize["accent"], "#10b981")
+
+            # 4. Returning from UprizeOS -> AitherOS snaps cleanly even if darkglass lags
+            dc.write_text(json.dumps({"ui_shell": "aitheros", "layout_mode": "command"}), encoding="utf-8")
+            t_back = load_os_theme(darkglass_path=dg, desktop_path=dc)
+            self.assertEqual(t_back["ui_shell"], "aitheros")
+            self.assertEqual(t_back["preset"], "aitheros")
+            self.assertEqual(t_back["kicker_brand"], "AITHEROS")
+            self.assertEqual(t_back["accent"], "#00e5ff")
+
     def test_json_extractor(self) -> None:
         raw = '<think>plan</think>\n```json\n{"thought":"ok","actions":[{"type":"done","summary":"hi"}]}\n```'
         parsed = _extract_json_obj(raw)

@@ -21,6 +21,7 @@ from .agent_engine import AwdiveEngine, probe_vision_backend
 from .config import (
     AWDIVE_CFG_PATH,
     DARKGLASS_LIVE_PATH,
+    DESKTOP_CFG_PATH,
     HTTP_HOST,
     HTTP_PORT,
     PID_PATH,
@@ -199,11 +200,31 @@ class AwdiveDaemon:
             return title[:64]
         return ""
 
-    def _current_theme_mtime(self) -> float:
+    def _current_theme_mtime(self) -> tuple[float, float]:
         try:
-            return DARKGLASS_LIVE_PATH.stat().st_mtime
+            dg_mt = DARKGLASS_LIVE_PATH.stat().st_mtime
         except OSError:
-            return 0.0
+            dg_mt = 0.0
+        try:
+            dc_mt = DESKTOP_CFG_PATH.stat().st_mtime
+        except OSError:
+            dc_mt = 0.0
+        return (dg_mt, dc_mt)
+
+    def _reload_os_theme(self) -> Dict[str, Any]:
+        self._theme_mtime = self._current_theme_mtime()
+        self.theme = load_os_theme(self.cfg)
+        theme_snap = dict(self.theme)
+        cfg_snap = dict(self.cfg)
+
+        def _apply() -> None:
+            if self.overlay:
+                self.overlay.set_theme(theme_snap)
+            if self.hud:
+                self.hud.apply_theme(theme_snap, cfg_snap)
+
+        self._ui_call(_apply)
+        return theme_snap
 
     def _build_ui(self) -> None:
         self.overlay = AnnotationOverlayWindow(self.theme)
@@ -227,12 +248,7 @@ class AwdiveDaemon:
     def _poll_theme_sync(self) -> bool:
         mt = self._current_theme_mtime()
         if mt != self._theme_mtime:
-            self._theme_mtime = mt
-            self.theme = load_os_theme(self.cfg)
-            if self.overlay:
-                self.overlay.set_theme(self.theme)
-            if self.hud:
-                self.hud.apply_theme(self.theme, self.cfg)
+            self._reload_os_theme()
         return True
 
     def _on_engine_state(self, st: Dict[str, Any]) -> bool:
@@ -496,6 +512,10 @@ class AwdiveDaemon:
                 "uptime_s": round(time.time() - self._started_at, 1),
                 "os_preset": self.theme.get("preset"),
                 "os_brand": self.theme.get("brand_name"),
+                "ui_shell": self.theme.get("ui_shell", "aitheros"),
+                "layout_mode": self.theme.get("layout_mode", "command"),
+                "kicker_brand": self.theme.get("kicker_brand", "AITHEROS"),
+                "kicker_glyph": self.theme.get("kicker_glyph", "◆"),
                 "accent": self.theme.get("accent"),
                 "vision_url": st.get("vision_url"),
                 "vision_model": st.get("vision_model"),
@@ -512,6 +532,10 @@ class AwdiveDaemon:
                 "hud_visible": bool(self.hud and self.hud.get_visible()),
                 "os_preset": self.theme.get("preset"),
                 "os_brand": self.theme.get("brand_name"),
+                "ui_shell": self.theme.get("ui_shell", "aitheros"),
+                "layout_mode": self.theme.get("layout_mode", "command"),
+                "kicker_brand": self.theme.get("kicker_brand", "AITHEROS"),
+                "kicker_glyph": self.theme.get("kicker_glyph", "◆"),
                 "accent": self.theme.get("accent"),
                 "privacy_mask": bool(self.cfg.get("privacy_mask", True)),
                 "scope_window": str(self.cfg.get("scope_window") or ""),
@@ -519,6 +543,20 @@ class AwdiveDaemon:
                 "config": dict(self.cfg),
             })
             return st
+
+        if action in ("sync-theme", "sync_theme", "reload-theme", "reload_theme"):
+            t = self._reload_os_theme()
+            return {
+                "ok": True,
+                "action": "sync-theme",
+                "os_preset": t.get("preset"),
+                "os_brand": t.get("brand_name"),
+                "ui_shell": t.get("ui_shell", "aitheros"),
+                "layout_mode": t.get("layout_mode", "command"),
+                "kicker_brand": t.get("kicker_brand", "AITHEROS"),
+                "kicker_glyph": t.get("kicker_glyph", "◆"),
+                "accent": t.get("accent"),
+            }
 
         if action in ("esc-tap", "esc_tap"):
             return self.handle_esc_tap()
@@ -664,12 +702,14 @@ class AwdiveDaemon:
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
                 self.send_header("Access-Control-Allow-Origin", "*")
+                self.send_header("Access-Control-Allow-Private-Network", "true")
                 self.end_headers()
                 self.wfile.write(body)
 
             def do_OPTIONS(self) -> None:
                 self.send_response(204)
                 self.send_header("Access-Control-Allow-Origin", "*")
+                self.send_header("Access-Control-Allow-Private-Network", "true")
                 self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
                 self.send_header("Access-Control-Allow-Headers", "Content-Type")
                 self.end_headers()
