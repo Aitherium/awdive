@@ -24,6 +24,7 @@ import urllib.request
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
+from . import dom_bridge
 from .config import load_config
 from .screen_stream import LiveScreenStream, ScreenFrame
 from .wayland_input import WaylandVirtualInput, hypr_env, hyprctl
@@ -155,6 +156,132 @@ def format_atspi_elements(elements: Any, *, max_items: int = 40) -> List[str]:
     return out
 
 
+def format_dom_elements(elements: Any, *, max_items: int = 45) -> List[str]:
+    """Format browser CDP DOM elements into compact normalized 0..1000 `[role] "name"@(x,y,w,h)` entries."""
+    if not elements or not isinstance(elements, (list, tuple)):
+        return []
+    out: List[str] = []
+    seen = set()
+    limit = max(0, int(max_items))
+    for el in elements:
+        if len(out) >= limit:
+            break
+        if not isinstance(el, dict):
+            continue
+        try:
+            x = max(0, min(1000, int(round(float(el["x"])))))
+            y = max(0, min(1000, int(round(float(el["y"])))))
+            w = max(0, min(1000, int(round(float(el["w"])))))
+            h = max(0, min(1000, int(round(float(el["h"])))))
+        except (KeyError, TypeError, ValueError):
+            continue
+        if w <= 0 or h <= 0:
+            continue
+        role = re.sub(r"\s+", "-", str(el.get("role") or el.get("tag") or "element").strip().lower())[:24] or "element"
+        name = re.sub(r"\s+", " ", str(el.get("name") or "").strip()).replace('"', "'")[:36]
+        entry = f'[{role}] "{name}"@({x},{y},{w},{h})'
+        if entry in seen:
+            continue
+        seen.add(entry)
+        out.append(entry)
+    return out
+
+
+def format_dirty_rects(dirty_rects: Any, *, max_items: int = 6) -> List[str]:
+    """Format normalized 0..1000 dirty-tile rects into compact `(x,y,w,h)` hints."""
+    if not dirty_rects or not isinstance(dirty_rects, (list, tuple)):
+        return []
+    out: List[str] = []
+    limit = max(0, int(max_items))
+    for r in dirty_rects:
+        if len(out) >= limit:
+            break
+        if not isinstance(r, dict):
+            continue
+        try:
+            x = max(0, min(1000, int(round(float(r["x"])))))
+            y = max(0, min(1000, int(round(float(r["y"])))))
+            w = max(0, min(1000, int(round(float(r["w"])))))
+            h = max(0, min(1000, int(round(float(r["h"])))))
+        except (KeyError, TypeError, ValueError):
+            continue
+        if w <= 0 or h <= 0:
+            continue
+        out.append(f"({x},{y},{w},{h})")
+    return out
+
+
+def _select_dirty_crop(
+    frame: ScreenFrame,
+    *,
+    cfg: Optional[Dict[str, Any]] = None,
+) -> Optional[Dict[str, Any]]:
+    """Select the primary high-res dirty crop to attach alongside the overview frame, if enabled."""
+    cfg_map = cfg if isinstance(cfg, dict) else {}
+    if "send_dirty_crops" in cfg_map:
+        enabled = bool(cfg_map.get("send_dirty_crops"))
+    else:
+        env_flag = str(os.environ.get("AWDIVE_SEND_DIRTY_CROPS") or "").strip().lower()
+        enabled = env_flag not in ("0", "false", "no", "off")
+    if not enabled:
+        return None
+
+    max_pct = float(cfg_map.get("dirty_crop_max_pct") or 35.0)
+    raw_pct = getattr(frame, "dirty_pct", None)
+    if raw_pct is not None:
+        try:
+            if float(raw_pct) >= max_pct:
+                return None
+        except (TypeError, ValueError):
+            pass
+
+    crops = getattr(frame, "dirty_crops", None)
+    if not isinstance(crops, (list, tuple)) or not crops:
+        return None
+    for crop in crops:
+        if isinstance(crop, dict) and str(crop.get("b64_jpeg") or "").strip():
+            return crop
+    return None
+
+
+def _parse_grounder_point(obj: Any) -> Optional[Tuple[float, float]]:
+    """Parse normalized 0..1000 `(x, y)` coordinates from a fast grounder JSON response."""
+    if not isinstance(obj, dict):
+        return None
+    x_val: Optional[float] = None
+    y_val: Optional[float] = None
+    if "x" in obj and "y" in obj:
+        try:
+            x_val = float(obj["x"])
+            y_val = float(obj["y"])
+        except (TypeError, ValueError):
+            return None
+    elif isinstance(obj.get("point"), (list, tuple)) and len(obj["point"]) >= 2:
+        try:
+            x_val = float(obj["point"][0])
+            y_val = float(obj["point"][1])
+        except (TypeError, ValueError):
+            return None
+    elif isinstance(obj.get("coords"), (list, tuple)) and len(obj["coords"]) >= 2:
+        try:
+            x_val = float(obj["coords"][0])
+            y_val = float(obj["coords"][1])
+        except (TypeError, ValueError):
+            return None
+    elif isinstance(obj.get("box"), (list, tuple)) and len(obj["box"]) >= 4:
+        try:
+            x1, y1, x2, y2 = (float(obj["box"][i]) for i in range(4))
+            x_val = (x1 + x2) * 0.5
+            y_val = (y1 + y2) * 0.5
+        except (TypeError, ValueError):
+            return None
+    if x_val is None or y_val is None:
+        return None
+    if not (0.0 <= x_val <= 1000.0 and 0.0 <= y_val <= 1000.0):
+        return None
+    return (round(x_val, 1), round(y_val, 1))
+
+
 def build_planner_context(
     frame: ScreenFrame,
     user_goal: str,
@@ -165,8 +292,9 @@ def build_planner_context(
     steer_notes: Sequence[str] = (),
     speed_tier: str = "fastest",
     ocr_items: Optional[Sequence[str]] = None,
+    dom_elements: Optional[Sequence[Dict[str, Any]]] = None,
 ) -> List[str]:
-    """Build compact token-efficient planner context fusing window state, AT-SPI widgets, and optional OCR."""
+    """Build compact token-efficient planner context fusing window state, dirty tiles, AT-SPI, DOM, and OCR."""
     fastest = str(speed_tier or "fastest").strip().lower() == "fastest"
     cx, cy = getattr(frame, "cursor_norm", (500, 500))
     delta = float(getattr(frame, "delta_score", 0.0) or 0.0)
@@ -204,10 +332,34 @@ def build_planner_context(
         if win_strs:
             lines.append("Windows: " + ", ".join(win_strs))
 
+    # Duck-typed dirty-tile delta hints from screen_stream / dirty_tiles
+    dirty_rects_fmt = format_dirty_rects(getattr(frame, "dirty_rects", []), max_items=4 if fastest else 6)
+    raw_dirty_pct = getattr(frame, "dirty_pct", None)
+    dirty_pct_val: Optional[float] = None
+    if raw_dirty_pct is not None:
+        try:
+            dirty_pct_val = max(0.0, min(100.0, float(raw_dirty_pct)))
+        except (TypeError, ValueError):
+            dirty_pct_val = None
+    if dirty_rects_fmt:
+        pct_note = f"; {dirty_pct_val:.1f}% changed" if dirty_pct_val is not None else ""
+        lines.append(f"Dirty regions (0..1000 x,y,w,h{pct_note}): " + ", ".join(dirty_rects_fmt))
+    elif dirty_pct_val is not None and dirty_pct_val < 100.0:
+        if dirty_pct_val <= 0.01:
+            lines.append("Dirty regions: 0.0% changed (unchanged screen)")
+        else:
+            lines.append(f"Dirty regions: {dirty_pct_val:.1f}% changed")
+
     atspi_cap = 35 if fastest else 50
     atspi_items = format_atspi_elements(getattr(frame, "atspi_elements", None), max_items=atspi_cap)
     if atspi_items:
         lines.append('AT-SPI widgets (0..1000 [role] "name"@(x,y,w,h)): ' + "; ".join(atspi_items))
+
+    dom_src = dom_elements if dom_elements is not None else getattr(frame, "dom_elements", None)
+    dom_cap = 35 if fastest else 45
+    dom_items = format_dom_elements(dom_src, max_items=dom_cap)
+    if dom_items:
+        lines.append('DOM elements (0..1000 [role] "name"@(x,y,w,h)): ' + "; ".join(dom_items))
 
     if ocr_items:
         lines.append('OCR text (0..1000 "label"@(cx,cy)): ' + ", ".join(ocr_items))
@@ -571,6 +723,8 @@ class AwdiveEngine:
         self._worker: Optional[threading.Thread] = None
         self._pending_confirm: Optional[PendingConfirmation] = None
         self._vision_url, self._vision_model = probe_vision_backend(self.cfg)
+        self._grounder_url, self._grounder_model = self._resolve_grounder()
+        self._single_image_urls: set[str] = set()
         self._vlm_cooldown_until = 0.0
         self._last_latency_ms = 0.0
 
@@ -588,6 +742,7 @@ class AwdiveEngine:
             max_dim = tier_target_dims(str(self.cfg.get("speed_tier") or "fastest"))[0]
             self.stream.configure(fps=float(self.cfg.get("stream_fps") or 3.5), max_dim=max_dim)
             self._vision_url, self._vision_model = probe_vision_backend(self.cfg)
+            self._grounder_url, self._grounder_model = self._resolve_grounder()
         self._emit_state()
         return dict(self.cfg)
 
@@ -613,6 +768,8 @@ class AwdiveEngine:
                 "paused_takeover": self._phase == "paused_takeover",
                 "vision_url": self._vision_url,
                 "vision_model": self._vision_model,
+                "grounder_url": self._grounder_url,
+                "grounder_model": self._grounder_model,
                 "last_latency_ms": self._last_latency_ms,
                 "partial_transcript": self._partial_preview,
                 "stream": self.stream.stats(),
@@ -792,7 +949,7 @@ class AwdiveEngine:
             return (
                 "awdive real-time Wayland/Hyprland computer-use agent. Coords are 0..1000 (0,0 top-left; 1000,1000 bottom-right).\n"
                 f"{mode_line}\n"
-                'AT-SPI widgets are `[role] "name"@(x,y,w,h)` in 0..1000; prefer deterministic widget center `(x+w/2,y+h/2)` alongside pixels/OCR.\n'
+                'AT-SPI widgets & browser DOM elements are `[role] "name"@(x,y,w,h)` in 0..1000; prefer deterministic center `(x+w/2,y+h/2)` alongside pixels/OCR.\n'
                 'Reply ONLY with one JSON object (no markdown): {"thought":"1-line","speak":"<=12 words or empty","actions":[...]}\n'
                 'Each action object MUST include "type": '
                 '{"type":"annotate","shapes":[{"kind":"circle|box|arrow|text","x":0,"y":0,"w":0,"h":0,"x2":0,"y2":0,"r":26,"label":"","color":"#10b981"}]} | '
@@ -819,7 +976,7 @@ class AwdiveEngine:
         return (
             "You are awdive, the real-time multimodal computer-use agent built into awnix / AitherOS / UprizeOS (Hyprland Wayland Linux).\n"
             "All screen coordinates use a normalized 0..1000 scale where (0,0) is top-left and (1000,1000) is bottom-right of the visible monitor.\n"
-            'When AT-SPI widgets are provided as `[role] "name"@(x,y,w,h)` (0..1000 coords), use their deterministic center `(x+w/2, y+h/2)` alongside visual pixels and OCR.\n'
+            'When AT-SPI widgets or browser DOM elements are provided as `[role] "name"@(x,y,w,h)` (0..1000 coords), use their deterministic center `(x+w/2, y+h/2)` alongside visual pixels and OCR.\n'
             f"{guide_clause}\n\n"
             "Return ONLY a single valid JSON object (no markdown fences, no commentary) with this schema:\n"
             "{\n"
@@ -904,6 +1061,127 @@ class AwdiveEngine:
                 fallback_cands.append((fu, fm))
         return fallback_cands
 
+    def _resolve_grounder(self) -> Tuple[str, str]:
+        """Resolve optional fast local grounder endpoint (2-Tier Planner + Grounder)."""
+        raw_url = str(
+            self.cfg.get("grounder_url")
+            or os.environ.get("AWDIVE_GROUNDER_URL")
+            or ""
+        ).strip()
+        if not raw_url:
+            return ("", "")
+        model = str(
+            self.cfg.get("grounder_model")
+            or os.environ.get("AWDIVE_GROUNDER_MODEL")
+            or "aither-grounder"
+        ).strip() or "aither-grounder"
+        return (_normalize_completions_url(raw_url), model)
+
+    def _should_refine_click(self, act: Dict[str, Any]) -> bool:
+        """Return True when a click action should be refined via the fast local grounder."""
+        g_url, _ = self._resolve_grounder()
+        if not g_url:
+            return False
+        label = str(act.get("label") or act.get("target") or "").strip()
+        if not label:
+            return False
+        if bool(act.get("refine_grounding")) or bool(self.cfg.get("refine_grounding")):
+            return True
+        if bool(act.get("high_confidence")):
+            return False
+        if "confidence" in act and act.get("confidence") is not None:
+            try:
+                if float(act["confidence"]) >= 0.85:
+                    return False
+                return True
+            except (TypeError, ValueError):
+                return True
+        # No high-confidence marker provided (or missing coords) -> refine via configured grounder
+        return True
+
+    def _refine_click_with_grounder(
+        self,
+        act: Dict[str, Any],
+        frame: ScreenFrame,
+    ) -> Optional[Tuple[float, float]]:
+        """Call the configured fast local grounder to refine click `(x, y)` in 0..1000 coords.
+
+        Strictly fail-soft: returns None on any network/parse error so the caller falls back cleanly.
+        """
+        g_url, g_model = self._resolve_grounder()
+        if not g_url:
+            return None
+        label = str(act.get("label") or act.get("target") or "").strip()
+        if not label:
+            return None
+
+        hint_bits = [f'Locate exact clickable center of UI element: "{label}".']
+        if act.get("x") is not None and act.get("y") is not None:
+            try:
+                hint_bits.append(f"Coarse planner hint: ({int(round(float(act['x'])))},{int(round(float(act['y'])))}).")
+            except (TypeError, ValueError):
+                pass
+        hint_bits.append('Return ONLY JSON: {"x": 0..1000, "y": 0..1000}.')
+
+        img_b64, _, _ = _prepare_vlm_image_b64(frame, speed_tier="fastest")
+        payload = {
+            "model": g_model,
+            "temperature": 0.0,
+            "max_tokens": 48,
+            "messages": [
+                {
+                    "role": "system",
+                    "content": 'Precise UI grounder. Coords are 0..1000. Reply ONLY with JSON {"x":0..1000,"y":0..1000}.',
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": " ".join(hint_bits)},
+                        {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{img_b64}"}},
+                    ],
+                },
+            ],
+        }
+        timeout_s = max(0.3, min(10.0, float(self.cfg.get("grounder_timeout_s") or 2.5)))
+        req = urllib.request.Request(
+            g_url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        ctx = _ssl_noverify() if g_url.startswith("https://") else None
+        try:
+            with urllib.request.urlopen(req, timeout=timeout_s, context=ctx) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            content, _ = _extract_completion_text(data)
+            obj = _extract_json_obj(content)
+            return _parse_grounder_point(obj)
+        except Exception:
+            return None
+
+    def _collect_frame_dom_elements(self, frame: ScreenFrame) -> List[Dict[str, Any]]:
+        """Collect interactive browser DOM elements via CDP when the active window is a browser/Electron app."""
+        existing = getattr(frame, "dom_elements", None)
+        if isinstance(existing, list) and existing:
+            return existing
+        if self.cfg.get("enable_dom_bridge", True) is False:
+            return []
+        aw = getattr(frame, "active_window", None)
+        if not dom_bridge.is_browser_window(aw):
+            return []
+        try:
+            cdp_url = self.cfg.get("cdp_url")
+            return dom_bridge.collect_dom_elements(
+                aw,
+                int(getattr(frame, "logical_w", 0) or 0),
+                int(getattr(frame, "logical_h", 0) or 0),
+                monitor_x=int(getattr(frame, "monitor_x", 0) or 0),
+                monitor_y=int(getattr(frame, "monitor_y", 0) or 0),
+                cdp_url=str(cdp_url) if cdp_url else None,
+            )
+        except Exception:
+            return []
+
     def _call_vision_model(
         self,
         frame: ScreenFrame,
@@ -925,6 +1203,7 @@ class AwdiveEngine:
         speed_tier = str(self.cfg.get("speed_tier") or "fastest").strip().lower()
         max_steps = int(self.cfg.get("max_steps") or 18)
         sys_prompt = self._build_system_prompt()
+        dom_elements = self._collect_frame_dom_elements(frame)
         ctx_lines = build_planner_context(
             frame,
             user_goal,
@@ -933,24 +1212,31 @@ class AwdiveEngine:
             history=self._history,
             steer_notes=steer_notes,
             speed_tier=speed_tier,
+            dom_elements=dom_elements,
         )
         img_b64, _, _ = _prepare_vlm_image_b64(frame, speed_tier=speed_tier)
+        dirty_crop = _select_dirty_crop(frame, cfg=self.cfg)
 
-        payload = {
-            "model": self._vision_model,
-            "temperature": 0.1,
-            "max_tokens": 320 if speed_tier == "fastest" else 560,
-            "messages": [
-                {"role": "system", "content": sys_prompt},
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": "\n".join(ctx_lines)},
-                        {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{img_b64}"}},
-                    ],
-                },
-            ],
-        }
+        base_user_content: List[Dict[str, Any]] = [
+            {"type": "text", "text": "\n".join(ctx_lines)},
+            {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{img_b64}"}},
+        ]
+        multi_user_content: Optional[List[Dict[str, Any]]] = None
+        if dirty_crop is not None:
+            crop_b64 = str(dirty_crop.get("b64_jpeg") or "").strip()
+            if crop_b64:
+                cx = dirty_crop.get("x", 0)
+                cy = dirty_crop.get("y", 0)
+                cw = dirty_crop.get("w", 0)
+                ch = dirty_crop.get("h", 0)
+                multi_user_content = list(base_user_content) + [
+                    {
+                        "type": "text",
+                        "text": f"High-res zoom of changed region ({cx},{cy},{cw},{ch}) in 0..1000 screen coords:",
+                    },
+                    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{crop_b64}"}},
+                ]
+
         candidates = self._resolve_vision_candidates()
 
         errs: List[str] = []
@@ -961,43 +1247,68 @@ class AwdiveEngine:
             for url, model in candidates:
                 if _is_stale():
                     return {"thought": "", "actions": []}
-                payload["model"] = model
-                t0 = time.monotonic()
-                req = urllib.request.Request(
-                    url,
-                    data=json.dumps(payload).encode("utf-8"),
-                    headers={"Content-Type": "application/json"},
-                    method="POST",
-                )
-                ctx = _ssl_noverify() if url.startswith("https://") else None
-                t_lim = 2.5 if "127.0.0.1:10000" in url else 7.5
-                try:
-                    with urllib.request.urlopen(req, timeout=t_lim, context=ctx) as resp:
-                        data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                use_multi = multi_user_content is not None and url not in self._single_image_urls
+                attempts = [multi_user_content, base_user_content] if use_multi else [base_user_content]
+                for attempt_idx, user_content in enumerate(attempts):
                     if _is_stale():
                         return {"thought": "", "actions": []}
-                    content, comp_tok = _extract_completion_text(data)
-                    if not content.strip():
-                        errs.append(f"{model}: empty completion (tokens={comp_tok})")
-                        continue
-                    obj = _extract_json_obj(content)
-                    if obj is not None:
-                        parsed = obj
-                        with self._lock:
-                            if not _is_stale():
-                                self._vision_url, self._vision_model = url, model
-                                self._last_latency_ms = round((time.monotonic() - t0) * 1000.0, 1)
+                    payload = {
+                        "model": model,
+                        "temperature": 0.1,
+                        "max_tokens": 320 if speed_tier == "fastest" else 560,
+                        "messages": [
+                            {"role": "system", "content": sys_prompt},
+                            {"role": "user", "content": user_content},
+                        ],
+                    }
+                    t0 = time.monotonic()
+                    req = urllib.request.Request(
+                        url,
+                        data=json.dumps(payload).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    ctx = _ssl_noverify() if url.startswith("https://") else None
+                    t_lim = 2.5 if "127.0.0.1:10000" in url else 7.5
+                    try:
+                        with urllib.request.urlopen(req, timeout=t_lim, context=ctx) as resp:
+                            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                        if _is_stale():
+                            return {"thought": "", "actions": []}
+                        content, comp_tok = _extract_completion_text(data)
+                        if not content.strip():
+                            if use_multi and attempt_idx == 0:
+                                self._single_image_urls.add(url)
+                                continue
+                            errs.append(f"{model}: empty completion (tokens={comp_tok})")
+                            break
+                        obj = _extract_json_obj(content)
+                        if obj is not None:
+                            parsed = obj
+                            with self._lock:
+                                if not _is_stale():
+                                    self._vision_url, self._vision_model = url, model
+                                    self._last_latency_ms = round((time.monotonic() - t0) * 1000.0, 1)
+                            break
+                        if not raw_fallback_text:
+                            raw_fallback_text = content.strip()
+                        errs.append(f"{model}: non-JSON response")
                         break
-                    if not raw_fallback_text:
-                        raw_fallback_text = content.strip()
-                    errs.append(f"{model}: non-JSON response")
-                except Exception as exc:
-                    errs.append(f"{model}: {exc}")
-                    continue
+                    except urllib.error.HTTPError as exc:
+                        if use_multi and attempt_idx == 0:
+                            self._single_image_urls.add(url)
+                            continue
+                        errs.append(f"{model}: {exc}")
+                        break
+                    except Exception as exc:
+                        errs.append(f"{model}: {exc}")
+                        break
+                if parsed is not None:
+                    break
             if parsed is None and not _is_stale():
                 self._vlm_cooldown_until = time.monotonic() + 90.0
 
-        # Hybrid Structured AT-SPI + Dark-Mode OCR + Window-Geometry Fallback if VLM lane is busy/unavailable
+        # Hybrid Structured AT-SPI + DOM + Dark-Mode OCR + Window-Geometry Fallback if VLM lane is busy/unavailable
         if parsed is None:
             if _is_stale():
                 return {"thought": "", "actions": []}
@@ -1011,6 +1322,7 @@ class AwdiveEngine:
                 steer_notes=steer_notes,
                 speed_tier=speed_tier,
                 ocr_items=ocr_items,
+                dom_elements=dom_elements,
             )
             text_payload = {
                 "temperature": 0.1,
@@ -1121,6 +1433,8 @@ class AwdiveEngine:
         prep_ms = round((time.monotonic() - t_prep0) * 1000.0, 2)
 
         atspi_items = format_atspi_elements(getattr(frame, "atspi_elements", None))
+        dom_elements = self._collect_frame_dom_elements(frame)
+        dom_items = format_dom_elements(dom_elements)
         t_ocr0 = time.monotonic()
         ocr_items = _extract_ocr_boxes(frame, max_items=45)
         ocr_ms = round((time.monotonic() - t_ocr0) * 1000.0, 2)
@@ -1132,6 +1446,7 @@ class AwdiveEngine:
             step=1,
             max_steps=1,
             speed_tier=speed_tier,
+            dom_elements=dom_elements,
         )
         ocr_ctx = build_planner_context(
             frame,
@@ -1140,6 +1455,7 @@ class AwdiveEngine:
             max_steps=1,
             speed_tier=speed_tier,
             ocr_items=ocr_items,
+            dom_elements=dom_elements,
         )
 
         test_lanes: List[Tuple[str, str, str]] = []
@@ -1251,6 +1567,7 @@ class AwdiveEngine:
             "aligned_32": (img_w % VL_PATCH_ALIGN == 0 and img_h % VL_PATCH_ALIGN == 0),
             "prep_ms": prep_ms,
             "atspi_count": len(atspi_items),
+            "dom_count": len(dom_items),
             "ocr_ms": ocr_ms,
             "ocr_count": len(ocr_items),
             "best_lane": best_lane,
@@ -1349,7 +1666,17 @@ class AwdiveEngine:
             return ("clear_annotations", False)
 
         if kind == "click":
-            lx, ly = self.input.norm_to_logical(float(act.get("x", 500)), float(act.get("y", 500)))
+            raw_x = act.get("x")
+            raw_y = act.get("y")
+            nx = float(500 if raw_x is None else raw_x)
+            ny = float(500 if raw_y is None else raw_y)
+            refined_tag = ""
+            if self._should_refine_click(act):
+                refined = self._refine_click_with_grounder(act, frame)
+                if refined is not None:
+                    nx, ny = refined
+                    refined_tag = " [grounded]"
+            lx, ly = self.input.norm_to_logical(nx, ny)
             btn = str(act.get("button") or "left").lower()
             clicks = int(act.get("clicks") or 1)
             label = str(act.get("label") or "")
@@ -1359,7 +1686,7 @@ class AwdiveEngine:
             if not ok:
                 self.stop(reason="Paused — You moved the mouse (Takeover)", paused_takeover=True)
                 return ("takeover", True)
-            return (f"click({btn}x{clicks} @{lx},{ly} {label})", False)
+            return (f"click({btn}x{clicks} @{lx},{ly} {label}{refined_tag})", False)
 
         if kind == "move":
             lx, ly = self.input.norm_to_logical(float(act.get("x", 500)), float(act.get("y", 500)))

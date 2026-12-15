@@ -12,8 +12,10 @@ Real-time voice + live-video multimodal computer-use agent with:
 CLI:
   awdive daemon                       # run pre-warmed HUD/Overlay/IPC daemon (:9452)
   awdive toggle                       # instant toggle HUD (or stop active run) [Ctrl+Space]
-  awdive run "<goal>"                 # execute a live desktop task immediately
+  awdive run [--sandbox] "<goal>"     # execute a live (or off-screen sandbox) desktop task
   awdive guide ["<question>"]         # Guide/Tutor mode: draw on-screen annotations only
+  awdive sandbox [probe|status|stop]  # probe or manage isolated off-screen Wayland sandboxes
+  awdive bench [--live-guide]         # run reproducible AitherDesktop v1.2 benchmark suite
   awdive voice                        # open HUD and start listening via local Whisper STT
   awdive annotate '<json-shapes>'     # draw live on-screen overlay shapes
   awdive clear                        # clear on-screen annotations
@@ -50,6 +52,7 @@ from awdive.config import (
     load_os_theme,
     save_config,
 )
+from awdive.sandbox_dive import probe_backends
 from awdive.screen_stream import LiveScreenStream
 from awdive.wayland_input import (
     WaylandVirtualInput,
@@ -199,6 +202,29 @@ def run_self_test() -> int:
     return 0 if all_ok else 1
 
 
+def _find_bench_script() -> Path | None:
+    candidates: List[Path] = []
+    env_p = os.environ.get("AWDIVE_BENCH_PATH")
+    if env_p:
+        candidates.append(Path(env_p).expanduser())
+    here = Path(__file__).resolve()
+    candidates.extend(
+        [
+            here.parent.parent / "bench" / "aitherdesktop_bench.py",
+            Path.cwd() / "bench" / "aitherdesktop_bench.py",
+            Path.home() / ".local" / "share" / "awdive" / "bench" / "aitherdesktop_bench.py",
+            Path.home() / ".gemini" / "antigravity" / "scratch" / "awdive" / "bench" / "aitherdesktop_bench.py",
+        ]
+    )
+    for cand in candidates:
+        try:
+            if cand.is_file():
+                return cand
+        except OSError:
+            continue
+    return None
+
+
 def main(argv: List[str]) -> int:
     if "--self-test" in argv:
         return run_self_test()
@@ -223,7 +249,26 @@ def main(argv: List[str]) -> int:
     psc = sub.add_parser("scope")
     psc.add_argument("target", nargs="*")
 
+    psb = sub.add_parser("sandbox")
+    psb.add_argument("op", nargs="?", default="status", choices=["probe", "status", "start", "stop"])
+    psb.add_argument("--dry-run", action="store_true")
+    psb.add_argument("--backend", default=None)
+    psb.add_argument("--resolution", default="1280x800")
+    psb.add_argument("--goal", default="")
+
+    pb = sub.add_parser("bench")
+    pb.add_argument("--json", dest="json_out", default="")
+    pb.add_argument("--md", dest="md_out", default="")
+    pb.add_argument("--live-guide", action="store_true")
+    pb.add_argument("--offline", action="store_true")
+    pb.add_argument("--frames", type=int, default=5)
+    pb.add_argument("--json-only", action="store_true")
+
     pr = sub.add_parser("run")
+    pr.add_argument("--sandbox", action="store_true", help="Run inside an isolated off-screen Wayland sandbox")
+    pr.add_argument("--dry-run", action="store_true", help="Probe/simulate sandbox session without mutating displays")
+    pr.add_argument("--backend", default=None, help="Preferred sandbox backend")
+    pr.add_argument("--resolution", default="1280x800", help="Sandbox output resolution (WxH)")
     pr.add_argument("goal", nargs="+")
 
     pg = sub.add_parser("guide")
@@ -242,6 +287,29 @@ def main(argv: List[str]) -> int:
         from awdive.daemon import AwdiveDaemon
         return AwdiveDaemon().run()
 
+    if cmd == "bench":
+        bench_script = _find_bench_script()
+        if bench_script is None:
+            print(json.dumps({"ok": False, "error": "aitherdesktop_bench.py not found; set AWDIVE_BENCH_PATH"}, indent=2))
+            return 1
+        b_cmd = [sys.executable, str(bench_script), "--frames", str(max(1, int(args.frames)))]
+        if args.json_out:
+            b_cmd.extend(["--json", args.json_out])
+        if args.md_out:
+            b_cmd.extend(["--md", args.md_out])
+        if args.live_guide:
+            b_cmd.append("--live-guide")
+        if args.offline:
+            b_cmd.append("--offline")
+        if args.json_only:
+            b_cmd.append("--json-only")
+        env = dict(os.environ)
+        py_path = env.get("PYTHONPATH", "")
+        lib_str = str(LIB_DIR)
+        if lib_str not in py_path.split(os.pathsep):
+            env["PYTHONPATH"] = f"{lib_str}{os.pathsep}{py_path}" if py_path else lib_str
+        return subprocess.run(b_cmd, env=env, check=False).returncode
+
     if cmd == "settings":
         updates = _parse_kv(args.kv)
         if updates:
@@ -255,8 +323,35 @@ def main(argv: List[str]) -> int:
             print(json.dumps(load_config(), indent=2))
         return 0
 
-    if cmd == "run":
-        res = _ensure_daemon_or_send({"action": "run", "goal": " ".join(args.goal)})
+    if cmd == "sandbox":
+        sb_payload: Dict[str, Any] = {
+            "action": "sandbox",
+            "op": args.op,
+            "dry_run": bool(args.dry_run),
+            "resolution": args.resolution,
+        }
+        if args.backend:
+            sb_payload["backend"] = args.backend
+        if args.goal:
+            sb_payload["goal"] = args.goal
+        if args.op == "probe":
+            try:
+                res = _send_ipc(sb_payload, timeout=2.5)
+                if not res.get("ok") and "unknown action" in str(res.get("error") or ""):
+                    res = {"action": "sandbox", "op": "probe", **probe_backends(preferred=args.backend)}
+            except OSError:
+                res = {"action": "sandbox", "op": "probe", **probe_backends(preferred=args.backend)}
+        else:
+            res = _ensure_daemon_or_send(sb_payload)
+    elif cmd == "run":
+        run_payload: Dict[str, Any] = {"action": "run", "goal": " ".join(args.goal)}
+        if args.sandbox:
+            run_payload["sandbox"] = True
+            run_payload["dry_run"] = bool(args.dry_run)
+            run_payload["resolution"] = args.resolution
+            if args.backend:
+                run_payload["backend"] = args.backend
+        res = _ensure_daemon_or_send(run_payload)
     elif cmd == "guide":
         res = _ensure_daemon_or_send({"action": "guide", "goal": " ".join(args.goal)})
     elif cmd == "annotate":

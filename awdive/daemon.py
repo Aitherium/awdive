@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 from . import __version__
+from . import overlay_hud as _overlay_hud
 from .overlay_hud import AnnotationOverlayWindow, AwdiveHudWindow
 from gi.repository import GLib, Gtk
 
@@ -30,6 +31,7 @@ from .config import (
     load_os_theme,
     save_config,
 )
+from .sandbox_dive import SandboxManager
 from .voice_io import VoiceIO
 from .wayland_input import (
     enter_takeover_submap,
@@ -83,11 +85,27 @@ class AwdiveDaemon:
             on_speak=lambda txt: self.voice.speak(txt, enabled=bool(self.cfg.get("voice_feedback", True))),
         )
         self._apply_stream_controls()
-        self.overlay: Optional[AnnotationOverlayWindow] = None
+        self.sandbox = SandboxManager()
+        self._sandbox_auto_owned = False
+        self.overlay: Optional[Any] = None
         self.hud: Optional[AwdiveHudWindow] = None
         self._http_server: Optional[ThreadingHTTPServer] = None
         self._sock_server: Optional[socket.socket] = None
         self._stop = threading.Event()
+
+    def _get_sandbox(self) -> SandboxManager:
+        sb = getattr(self, "sandbox", None)
+        if sb is None:
+            sb = SandboxManager()
+            self.sandbox = sb
+        return sb
+
+    def _is_sandbox_active(self) -> bool:
+        sb = getattr(self, "sandbox", None)
+        if sb is None:
+            return False
+        sess = getattr(sb, "_session", None)
+        return bool(sess is not None and getattr(sess, "active", False))
 
     def _load_full_config(self) -> Dict[str, Any]:
         cfg = load_config()
@@ -227,7 +245,8 @@ class AwdiveDaemon:
         return theme_snap
 
     def _build_ui(self) -> None:
-        self.overlay = AnnotationOverlayWindow(self.theme)
+        overlay_cls = getattr(_overlay_hud, "MultiMonitorOverlay", AnnotationOverlayWindow)
+        self.overlay = overlay_cls(self.theme)
         self.hud = AwdiveHudWindow(
             cfg=self.cfg,
             theme=self.theme,
@@ -355,6 +374,12 @@ class AwdiveDaemon:
             self.voice.stop_listening()
             self.voice.stop_speaking()
             self.engine.stop(reason=reason)
+            if getattr(self, "_sandbox_auto_owned", False):
+                self._sandbox_auto_owned = False
+                try:
+                    self._get_sandbox().stop()
+                except Exception:
+                    pass
         finally:
             self._reset_drive_submap(force=True)
 
@@ -499,6 +524,37 @@ class AwdiveDaemon:
         self._handle_settings_change({"scope_window": target})
         return {"ok": True, "action": "scope", "scope_window": str(self.cfg.get("scope_window") or "")}
 
+    def _handle_sandbox(self, cmd: Dict[str, Any]) -> Dict[str, Any]:
+        sb = self._get_sandbox()
+        op = str(
+            cmd.get("op")
+            or cmd.get("subaction")
+            or cmd.get("command")
+            or "status"
+        ).strip().lower()
+
+        if op == "probe":
+            res = sb.probe_backends(preferred=cmd.get("backend"))
+            return {"action": "sandbox", "op": "probe", **res}
+        if op == "start":
+            self._sandbox_auto_owned = False
+            res = sb.start(
+                goal=str(cmd.get("goal") or "").strip(),
+                backend=cmd.get("backend"),
+                resolution=str(cmd.get("resolution") or "1280x800"),
+                dry_run=_parse_bool(cmd.get("dry_run"), False),
+                output_name=cmd.get("output_name"),
+            )
+            return {"action": "sandbox", "op": "start", **res}
+        if op == "stop":
+            self._sandbox_auto_owned = False
+            res = sb.stop()
+            return {"action": "sandbox", "op": "stop", **res}
+        if op == "status":
+            res = sb.status()
+            return {"action": "sandbox", "op": "status", **res}
+        return {"ok": False, "action": "sandbox", "error": f"unknown sandbox op: {op}"}
+
     def dispatch_command(self, cmd: Dict[str, Any]) -> Dict[str, Any]:
         action = str(cmd.get("action") or "status").strip().lower()
 
@@ -522,6 +578,7 @@ class AwdiveDaemon:
                 "privacy_mask": bool(self.cfg.get("privacy_mask", True)),
                 "scope_window": str(self.cfg.get("scope_window") or ""),
                 "submap_active": self.submap_active,
+                "sandbox_active": self._is_sandbox_active(),
             }
 
         if action == "status":
@@ -540,6 +597,7 @@ class AwdiveDaemon:
                 "privacy_mask": bool(self.cfg.get("privacy_mask", True)),
                 "scope_window": str(self.cfg.get("scope_window") or ""),
                 "submap_active": self.submap_active,
+                "sandbox_active": self._is_sandbox_active(),
                 "config": dict(self.cfg),
             })
             return st
@@ -566,6 +624,9 @@ class AwdiveDaemon:
 
         if action == "scope":
             return self._handle_scope(cmd)
+
+        if action == "sandbox":
+            return self._handle_sandbox(cmd)
 
         if action == "toggle":
             def _do() -> bool:
@@ -605,9 +666,34 @@ class AwdiveDaemon:
         if action in ("run", "guide"):
             goal = str(cmd.get("goal") or cmd.get("prompt") or "").strip()
             mode = "guide" if action == "guide" else str(cmd.get("mode") or "drive")
+            use_sandbox = _parse_bool(cmd.get("sandbox"), False)
             if not goal:
                 GLib.idle_add(lambda: (self._handle_settings_change({"mode": mode}), self.hud.show_and_focus() if self.hud else None, False)[2])
                 return {"ok": True, "action": action, "hud": "opened"}
+            if use_sandbox:
+                dry_run = _parse_bool(cmd.get("dry_run"), False)
+                sb_res = self._get_sandbox().start(
+                    goal=goal,
+                    backend=cmd.get("sandbox_backend") or cmd.get("backend"),
+                    resolution=str(cmd.get("sandbox_resolution") or cmd.get("resolution") or "1280x800"),
+                    dry_run=dry_run,
+                    output_name=cmd.get("output_name"),
+                )
+                if not sb_res.get("ok"):
+                    return {"ok": False, "action": action, "sandbox": sb_res, "error": sb_res.get("error", "sandbox start failed")}
+                self._sandbox_auto_owned = True
+                if dry_run:
+                    return {
+                        "ok": True,
+                        "action": action,
+                        "mode": mode,
+                        "goal": goal,
+                        "dry_run": True,
+                        "sandbox": sb_res,
+                    }
+                self._ui_call(lambda: (self._handle_settings_change({"mode": mode}), self.hud.present() if self.hud else None))
+                eng_res = self.engine.start_task(goal, mode=mode)
+                return {**eng_res, "sandbox": sb_res}
             GLib.idle_add(lambda: (self._handle_settings_change({"mode": mode}), self.hud.present() if self.hud else None, False)[2])
             return self.engine.start_task(goal, mode=mode)
 
@@ -715,7 +801,8 @@ class AwdiveDaemon:
                 self.end_headers()
 
             def do_GET(self) -> None:
-                p = self.path.split("?", 1)[0].rstrip("/") or "/health"
+                raw_path, _, query = self.path.partition("?")
+                p = raw_path.rstrip("/") or "/health"
                 if p == "/health":
                     self._send(200, daemon.dispatch_command({"action": "health"}))
                 elif p == "/status":
@@ -726,6 +813,13 @@ class AwdiveDaemon:
                     self._send(200, daemon.dispatch_command({"action": "privacy"}))
                 elif p == "/scope":
                     self._send(200, daemon.dispatch_command({"action": "scope"}))
+                elif p == "/sandbox" or p.startswith("/sandbox/"):
+                    sub_op = p.split("/", 2)[2] if p.startswith("/sandbox/") else ""
+                    if not sub_op and "op=probe" in query:
+                        sub_op = "probe"
+                    op = sub_op if sub_op in ("probe", "status") else "status"
+                    res = daemon.dispatch_command({"action": "sandbox", "op": op})
+                    self._send(200 if res.get("ok") else 400, res)
                 else:
                     self._send(404, {"ok": False, "error": f"not found: {p}"})
 
@@ -739,11 +833,16 @@ class AwdiveDaemon:
                         data = {}
                 except Exception:
                     data = {}
-                action = p or str(data.get("action") or "status")
-                if action == "settings" and "updates" not in data:
-                    data = {"action": "settings", "updates": data}
+                if p.startswith("sandbox/"):
+                    sub_op = p.split("/", 1)[1].strip("/")
+                    data["action"] = "sandbox"
+                    data.setdefault("op", sub_op)
                 else:
-                    data["action"] = action
+                    action = p or str(data.get("action") or "status")
+                    if action == "settings" and "updates" not in data:
+                        data = {"action": "settings", "updates": data}
+                    else:
+                        data["action"] = action
                 res = daemon.dispatch_command(data)
                 self._send(200 if res.get("ok") else 400, res)
 
@@ -754,6 +853,7 @@ class AwdiveDaemon:
     def run(self) -> int:
         PID_PATH.write_text(f"{os.getpid()}\n", encoding="utf-8")
         atexit.register(self._reset_drive_submap, force=True)
+        atexit.register(self._get_sandbox().cleanup_all)
         app = Gtk.Application(application_id="com.aitherium.awnix.awdive")
 
         def _on_activate(_app: Gtk.Application) -> None:
@@ -773,6 +873,7 @@ class AwdiveDaemon:
                 self.voice.stop_listening()
                 self.voice.stop_speaking()
                 self.engine.stop(reason="Daemon shutdown")
+                self._get_sandbox().cleanup_all()
             finally:
                 self._reset_drive_submap(force=True)
             if self._http_server:

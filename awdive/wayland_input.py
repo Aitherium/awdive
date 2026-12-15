@@ -151,21 +151,63 @@ def get_cursor_pos() -> Optional[Tuple[int, int]]:
         return None
 
 
+def get_all_monitors() -> List[Dict[str, Any]]:
+    """Return all enabled Hyprland monitor metadata dicts (falls back to single default monitor)."""
+    try:
+        mons = json.loads(hyprctl("monitors", "-j") or "[]")
+        if isinstance(mons, list):
+            active = [m for m in mons if isinstance(m, dict) and not m.get("disabled")]
+            if active:
+                return active
+    except Exception:
+        pass
+    return [{"name": "eDP-1", "x": 0, "y": 0, "width": 1920, "height": 1080, "scale": 1.0, "focused": True}]
+
+
+def get_monitor_by_name(
+    name: str, monitors: Optional[List[Dict[str, Any]]] = None
+) -> Optional[Dict[str, Any]]:
+    """Find a connected monitor dict by exact (or case-insensitive) connector name."""
+    target = str(name or "").strip()
+    if not target:
+        return None
+    mons = monitors if monitors is not None else get_all_monitors()
+    for m in mons:
+        if str(m.get("name") or "") == target:
+            return m
+    low = target.lower()
+    for m in mons:
+        if str(m.get("name") or "").lower() == low:
+            return m
+    return None
+
+
 def get_focused_monitor() -> Dict[str, Any]:
     try:
         mons = json.loads(hyprctl("monitors", "-j") or "[]")
         if isinstance(mons, list) and mons:
             for m in mons:
-                if m.get("focused"):
+                if isinstance(m, dict) and m.get("focused"):
                     return m
-            return mons[0]
+            for m in mons:
+                if isinstance(m, dict):
+                    return m
     except Exception:
         pass
     return {"name": "eDP-1", "x": 0, "y": 0, "width": 1920, "height": 1080, "scale": 1.0}
 
 
-def monitor_logical_bounds(mon: Optional[Dict[str, Any]] = None) -> Tuple[int, int, int, int, float]:
-    m = mon or get_focused_monitor()
+def monitor_logical_bounds(
+    mon: Optional[Dict[str, Any]] = None,
+    *,
+    monitor_name: Optional[str] = None,
+) -> Tuple[int, int, int, int, float]:
+    if mon is not None:
+        m = mon
+    elif monitor_name:
+        m = get_monitor_by_name(monitor_name) or get_focused_monitor()
+    else:
+        m = get_focused_monitor()
     scale = max(0.5, float(m.get("scale") or 1.0))
     pw = int(m.get("width") or 1920)
     ph = int(m.get("height") or 1080)
@@ -177,6 +219,24 @@ def monitor_logical_bounds(mon: Optional[Dict[str, Any]] = None) -> Tuple[int, i
     ox = int(m.get("x") or 0)
     oy = int(m.get("y") or 0)
     return (ox, oy, lw, lh, scale)
+
+
+def virtual_desktop_bounds(
+    monitors: Optional[List[Dict[str, Any]]] = None,
+) -> Tuple[int, int, int, int]:
+    """Compute union logical bounding box (min_x, min_y, total_w, total_h) across all monitors."""
+    mons = monitors if monitors is not None else get_all_monitors()
+    if not mons:
+        ox, oy, lw, lh, _ = monitor_logical_bounds()
+        return (ox, oy, lw, lh)
+    rects = [monitor_logical_bounds(m) for m in mons]
+    min_x = min(r[0] for r in rects)
+    min_y = min(r[1] for r in rects)
+    max_x = max(r[0] + r[2] for r in rects)
+    max_y = max(r[1] + r[3] for r in rects)
+    total_w = max(1, max_x - min_x)
+    total_h = max(1, max_y - min_y)
+    return (min_x, min_y, total_w, total_h)
 
 
 def _generate_xkb_keymap_bytes() -> Optional[bytes]:
@@ -458,19 +518,49 @@ class WaylandVirtualInput:
             self._vk_id = None
             self._keymap_sent = False
 
-    def _move_raw(self, lx: int, ly: int) -> Tuple[int, int]:
-        """Move pointer to logical coordinates (lx, ly) using virtual pointer or hyprctl fallback."""
-        ox, oy, lw, lh, _ = monitor_logical_bounds()
+    def _move_raw(
+        self,
+        lx: int,
+        ly: int,
+        *,
+        monitor_name: Optional[str] = None,
+        span_all_monitors: bool = False,
+    ) -> Tuple[int, int]:
+        """Move pointer to logical coordinates (lx, ly) using virtual pointer or hyprctl fallback.
+
+        When ``span_all_monitors=True``, clamps against the full multi-monitor virtual desktop union.
+        When ``monitor_name`` is specified, clamps against that monitor's logical bounds.
+        Virtual pointer absolute extents map against the multi-monitor union whenever multiple
+        monitors are active (identical to single-monitor bounds on 1-monitor setups).
+        """
+        if span_all_monitors:
+            vx, vy, vw, vh = virtual_desktop_bounds()
+            ox, oy, lw, lh = vx, vy, vw, vh
+        elif monitor_name:
+            mons = get_all_monitors()
+            target = get_monitor_by_name(monitor_name, mons)
+            ox, oy, lw, lh, _ = (
+                monitor_logical_bounds(target) if target is not None else monitor_logical_bounds()
+            )
+            vx, vy, vw, vh = virtual_desktop_bounds(mons) if len(mons) > 1 else (ox, oy, lw, lh)
+        else:
+            ox, oy, lw, lh, _ = monitor_logical_bounds()
+            mons = get_all_monitors()
+            if len(mons) > 1:
+                vx, vy, vw, vh = virtual_desktop_bounds(mons)
+            else:
+                vx, vy, vw, vh = ox, oy, lw, lh
+
         cx = max(ox, min(ox + lw - 1, int(round(lx))))
         cy = max(oy, min(oy + lh - 1, int(round(ly))))
-        rel_x = max(0, min(lw - 1, cx - ox))
-        rel_y = max(0, min(lh - 1, cy - oy))
+        rel_x = max(0, min(vw - 1, cx - vx))
+        rel_y = max(0, min(vh - 1, cy - vy))
         with self._lock:
             self.ensure_connected()
             if self._sock and self._vp_id:
                 t_ms = self._now_ms()
                 self._sock.sendall(
-                    _wl_msg(self._vp_id, 1, struct.pack("<IIIII", t_ms, rel_x, rel_y, lw, lh))
+                    _wl_msg(self._vp_id, 1, struct.pack("<IIIII", t_ms, rel_x, rel_y, vw, vh))
                     + _wl_msg(self._vp_id, 4)
                 )
                 self._drain_nonblocking()
@@ -492,16 +582,18 @@ class WaylandVirtualInput:
         *,
         speed: str = "fast",
         takeover_threshold_px: int = 22,
+        monitor_name: Optional[str] = None,
+        span_all_monitors: bool = False,
     ) -> Tuple[bool, Tuple[int, int]]:
         """Smoothly glide cursor to (tx, ty) while watching for physical user mouse takeover."""
         cur = get_cursor_pos() or (tx, ty)
         if speed == "instant":
-            pos = self._move_raw(tx, ty)
+            pos = self._move_raw(tx, ty, monitor_name=monitor_name, span_all_monitors=span_all_monitors)
             return (True, pos)
 
         dist = math.hypot(tx - cur[0], ty - cur[1])
         if dist < 4:
-            pos = self._move_raw(tx, ty)
+            pos = self._move_raw(tx, ty, monitor_name=monitor_name, span_all_monitors=span_all_monitors)
             return (True, pos)
 
         if speed == "smooth":
@@ -514,6 +606,7 @@ class WaylandVirtualInput:
         sx, sy = cur
         step_dt = duration / steps
         self._last_synth_pos = cur
+        last_pos = (tx, ty)
         for i in range(1, steps + 1):
             if self._takeover_flag.is_set():
                 return (False, self._last_synth_pos or cur)
@@ -529,13 +622,32 @@ class WaylandVirtualInput:
             e = 1.0 - (1.0 - t) ** 3
             nx = int(round(sx + (tx - sx) * e))
             ny = int(round(sy + (ty - sy) * e))
-            self._move_raw(nx, ny)
+            last_pos = self._move_raw(
+                nx, ny, monitor_name=monitor_name, span_all_monitors=span_all_monitors
+            )
             time.sleep(step_dt)
-        return (True, (tx, ty))
+        return (True, last_pos)
 
-    def norm_to_logical(self, x_norm: float, y_norm: float) -> Tuple[int, int]:
-        """Convert normalized 0..1000 coordinates to logical Hyprland screen coordinates."""
-        ox, oy, lw, lh, _ = monitor_logical_bounds()
+    def norm_to_logical(
+        self,
+        x_norm: float,
+        y_norm: float,
+        *,
+        monitor_name: Optional[str] = None,
+        span_all_monitors: bool = False,
+    ) -> Tuple[int, int]:
+        """Convert normalized 0..1000 coordinates to logical Hyprland screen coordinates.
+
+        Defaults to the focused monitor (backwards-compatible single-monitor behavior).
+        Pass ``monitor_name`` for a specific connected monitor, or ``span_all_monitors=True``
+        to map across the union virtual desktop bounding box.
+        """
+        if span_all_monitors:
+            ox, oy, lw, lh = virtual_desktop_bounds()
+        elif monitor_name:
+            ox, oy, lw, lh, _ = monitor_logical_bounds(monitor_name=monitor_name)
+        else:
+            ox, oy, lw, lh, _ = monitor_logical_bounds()
         nx = max(0.0, min(1000.0, float(x_norm))) / 1000.0
         ny = max(0.0, min(1000.0, float(y_norm))) / 1000.0
         return (ox + int(round(nx * lw)), oy + int(round(ny * lh)))
@@ -561,8 +673,17 @@ class WaylandVirtualInput:
         clicks: int = 1,
         speed: str = "fast",
         takeover_threshold_px: int = 22,
+        monitor_name: Optional[str] = None,
+        span_all_monitors: bool = False,
     ) -> bool:
-        ok, _ = self.move_smooth(lx, ly, speed=speed, takeover_threshold_px=takeover_threshold_px)
+        ok, _ = self.move_smooth(
+            lx,
+            ly,
+            speed=speed,
+            takeover_threshold_px=takeover_threshold_px,
+            monitor_name=monitor_name,
+            span_all_monitors=span_all_monitors,
+        )
         if not ok:
             return False
         time.sleep(0.025)
@@ -587,20 +708,52 @@ class WaylandVirtualInput:
         button: str = "left",
         speed: str = "smooth",
         takeover_threshold_px: int = 22,
+        monitor_name: Optional[str] = None,
+        span_all_monitors: bool = False,
     ) -> bool:
-        ok, _ = self.move_smooth(x1, y1, speed=speed, takeover_threshold_px=takeover_threshold_px)
+        ok, _ = self.move_smooth(
+            x1,
+            y1,
+            speed=speed,
+            takeover_threshold_px=takeover_threshold_px,
+            monitor_name=monitor_name,
+            span_all_monitors=span_all_monitors,
+        )
         if not ok:
             return False
         code = BTN_RIGHT if button == "right" else BTN_LEFT
         self.button(code, True)
         time.sleep(0.04)
-        ok2, _ = self.move_smooth(x2, y2, speed="smooth", takeover_threshold_px=takeover_threshold_px)
+        ok2, _ = self.move_smooth(
+            x2,
+            y2,
+            speed="smooth",
+            takeover_threshold_px=takeover_threshold_px,
+            monitor_name=monitor_name,
+            span_all_monitors=span_all_monitors,
+        )
         time.sleep(0.03)
         self.button(code, False)
         return ok2
 
-    def scroll(self, lx: int, ly: int, dy: float = 0.0, dx: float = 0.0, *, speed: str = "fast") -> bool:
-        ok, _ = self.move_smooth(lx, ly, speed=speed)
+    def scroll(
+        self,
+        lx: int,
+        ly: int,
+        dy: float = 0.0,
+        dx: float = 0.0,
+        *,
+        speed: str = "fast",
+        monitor_name: Optional[str] = None,
+        span_all_monitors: bool = False,
+    ) -> bool:
+        ok, _ = self.move_smooth(
+            lx,
+            ly,
+            speed=speed,
+            monitor_name=monitor_name,
+            span_all_monitors=span_all_monitors,
+        )
         if not ok:
             return False
         with self._lock:

@@ -1,10 +1,11 @@
-"""Real-time full-duplex local voice I/O (PipeWire VAD + streaming Whisper STT :10004 + barge-in TTS)."""
+"""Real-time full-duplex local voice I/O (PipeWire VAD + WebSocket/HTTP Whisper STT + barge-in TTS)."""
 from __future__ import annotations
 
 import array
 import io
 import json
 import math
+import os
 import re
 import shutil
 import subprocess
@@ -15,14 +16,24 @@ import urllib.request
 import uuid
 import wave
 from pathlib import Path
-from typing import Callable, Optional, Tuple
+from typing import Any, Callable, List, Optional, Tuple, Union
+
+try:
+    from websockets.exceptions import ConnectionClosedOK as _WsClosedOK
+    from websockets.sync.client import connect as _ws_connect
+except Exception:  # pragma: no cover - optional runtime dependency
+    _WsClosedOK = None  # type: ignore[assignment]
+    _ws_connect = None  # type: ignore[assignment]
 
 SAMPLE_RATE = 16000
-CHUNK_BYTES = 3200  # 100ms of s16le mono at 16 kHz
+CHUNK_BYTES = 3200  # 100ms of s16le mono at 16 kHz (snappy <100ms RMS barge-in ticks)
+STREAM_FRAME_MS = 250
+STREAM_FRAME_BYTES = int(SAMPLE_RATE * 2 * STREAM_FRAME_MS / 1000)  # 8000 bytes = 250ms PCM frame
 SPEECH_RMS_THRESHOLD = 0.015
-DEFAULT_PARTIAL_MIN_SPEECH_S = 0.7
-DEFAULT_PARTIAL_INTERVAL_S = 0.9
+DEFAULT_PARTIAL_MIN_SPEECH_S = 0.45
+DEFAULT_PARTIAL_INTERVAL_S = 0.45
 DEFAULT_PARTIAL_WINDOW_S = 6.0
+STT_WS_ENV_VAR = "AWDIVE_STT_WS_URL"
 
 LEXICON_FIXES = [
     (re.compile(r"\b(?:aether\s*os|ether\s*os)\b", re.I), "AitherOS"),
@@ -118,12 +129,273 @@ class PartialTranscriptDeduplicator:
         return cleaned
 
 
-class VoiceIO:
-    """Full-duplex PipeWire microphone recorder (VAD + incremental Whisper STT) + barge-in TTS."""
+def _parse_ws_stt_message(raw: Union[str, bytes]) -> Tuple[str, bool]:
+    """Parse a streaming STT WebSocket server message into (raw_text, is_final)."""
+    if isinstance(raw, bytes):
+        text = raw.decode("utf-8", errors="replace").strip()
+    else:
+        text = str(raw or "").strip()
+    if not text:
+        return ("", False)
+    try:
+        obj = json.loads(text)
+    except Exception:
+        return (text, False)
+    if not isinstance(obj, dict):
+        return (str(obj), False)
 
-    def __init__(self, stt_url: str, tts_url: str) -> None:
+    transcript = ""
+    for key in ("text", "partial", "transcript", "delta"):
+        val = obj.get(key)
+        if isinstance(val, str) and val.strip():
+            transcript = val
+            break
+    if not transcript and isinstance(obj.get("alternatives"), list):
+        for alt in obj["alternatives"]:
+            if isinstance(alt, dict):
+                cand = alt.get("transcript") or alt.get("text")
+                if isinstance(cand, str) and cand.strip():
+                    transcript = cand
+                    break
+
+    msg_type = str(obj.get("type") or "").strip().lower()
+    if "is_final" in obj:
+        is_final = bool(obj["is_final"])
+    elif "final" in obj:
+        is_final = bool(obj["final"])
+    elif msg_type in ("final", "completed", "done", "transcript"):
+        is_final = True
+    elif msg_type in ("partial", "interim", "delta"):
+        is_final = False
+    else:
+        is_final = False
+    return (transcript, is_final)
+
+
+class StreamingSTTSession:
+    """Low-latency WebSocket streaming PCM STT session (250ms s16le 16kHz binary frames).
+
+    Buffers incoming 100ms PipeWire chunks and transmits 250ms (8000-byte) raw PCM frames
+    directly while asynchronously receiving partial and final transcripts. Fails fast on
+    connection or transport errors so VoiceIO transparently falls back to HTTP Whisper.
+    """
+
+    def __init__(
+        self,
+        ws_url: str,
+        *,
+        on_partial: Optional[Callable[[str], None]] = None,
+        dedup: Optional[PartialTranscriptDeduplicator] = None,
+        dedup_lock: Optional[threading.Lock] = None,
+        frame_bytes: int = STREAM_FRAME_BYTES,
+        connect_timeout_s: float = 0.8,
+        recv_timeout_s: float = 0.15,
+        ws_connector: Optional[Callable[..., Any]] = None,
+    ) -> None:
+        self.ws_url = str(ws_url or "").strip()
+        self._on_partial = on_partial
+        self._dedup = dedup or PartialTranscriptDeduplicator()
+        self._dedup_lock = dedup_lock or threading.Lock()
+        self.frame_bytes = max(320, int(frame_bytes))
+        self.connect_timeout_s = max(0.1, float(connect_timeout_s))
+        self.recv_timeout_s = max(0.05, float(recv_timeout_s))
+        self._ws_connector = ws_connector
+
+        self._ws_cm: Any = None
+        self._ws: Any = None
+        self._pcm_buf = bytearray()
+        self._send_lock = threading.Lock()
+        self._state_lock = threading.Lock()
+        self._stop = threading.Event()
+        self._finishing = threading.Event()
+        self._final_event = threading.Event()
+        self._recv_thread: Optional[threading.Thread] = None
+
+        self._failed = False
+        self._closed = False
+        self._latest_text = ""
+        self._final_texts: List[str] = []
+        self.frames_sent = 0
+        self.bytes_sent = 0
+
+    @property
+    def failed(self) -> bool:
+        return self._failed
+
+    @property
+    def active(self) -> bool:
+        return self._ws is not None and not self._failed and not self._closed
+
+    def connect(self) -> bool:
+        if not self.ws_url.startswith(("ws://", "wss://")):
+            self._failed = True
+            return False
+        connector = self._ws_connector if self._ws_connector is not None else _ws_connect
+        if connector is None:
+            self._failed = True
+            return False
+        try:
+            conn = connector(
+                self.ws_url,
+                open_timeout=self.connect_timeout_s,
+                close_timeout=0.5,
+            )
+            if hasattr(conn, "__enter__") and hasattr(conn, "__exit__"):
+                self._ws_cm = conn
+                ws = conn.__enter__()
+            else:
+                self._ws_cm = None
+                ws = conn
+        except Exception:
+            self._ws_cm = None
+            self._failed = True
+            return False
+
+        self._ws = ws
+        self._recv_thread = threading.Thread(
+            target=self._recv_loop,
+            name="awdive-stt-ws-recv",
+            daemon=True,
+        )
+        self._recv_thread.start()
+        return True
+
+    def _recv_loop(self) -> None:
+        ws = self._ws
+        if ws is None:
+            return
+        while not self._stop.is_set():
+            try:
+                msg = ws.recv(timeout=self.recv_timeout_s)
+            except TimeoutError:
+                continue
+            except Exception as exc:
+                if _WsClosedOK is not None and isinstance(exc, _WsClosedOK):
+                    break
+                if isinstance(exc, (EOFError, StopIteration)):
+                    break
+                if not self._finishing.is_set() and not self._stop.is_set():
+                    self._failed = True
+                break
+
+            if msg is None:
+                break
+
+            raw_txt, is_final = _parse_ws_stt_message(msg)
+            if not raw_txt:
+                continue
+            polished = _polish_transcript(raw_txt)
+            if not polished:
+                continue
+
+            with self._state_lock:
+                self._latest_text = polished
+                if is_final:
+                    self._final_texts.append(polished)
+                    self._final_event.set()
+
+            if self._on_partial is not None and not self._stop.is_set():
+                with self._dedup_lock:
+                    emit = self._dedup.accept(raw_txt)
+                if emit:
+                    try:
+                        self._on_partial(emit)
+                    except Exception:
+                        pass
+
+    def send_pcm(self, data: bytes) -> bool:
+        """Buffer PCM audio and transmit complete 250ms (8000-byte) binary frames."""
+        if not data:
+            return self.active
+        if not self.active:
+            return False
+        self._pcm_buf.extend(data)
+        while len(self._pcm_buf) >= self.frame_bytes:
+            frame = bytes(self._pcm_buf[: self.frame_bytes])
+            del self._pcm_buf[: self.frame_bytes]
+            try:
+                with self._send_lock:
+                    if self._ws is None or self._closed:
+                        return False
+                    self._ws.send(frame)
+                self.frames_sent += 1
+                self.bytes_sent += len(frame)
+            except Exception:
+                self._failed = True
+                self.close()
+                return False
+        return True
+
+    def finish(self, wait_timeout_s: float = 0.6) -> str:
+        """Flush trailing PCM, send EOF marker, wait briefly for final transcript, and close."""
+        self._finishing.set()
+        if self._ws is not None and not self._failed and not self._closed:
+            try:
+                with self._send_lock:
+                    if self._pcm_buf:
+                        tail = bytes(self._pcm_buf)
+                        self._pcm_buf.clear()
+                        self._ws.send(tail)
+                        self.frames_sent += 1
+                        self.bytes_sent += len(tail)
+                    self._ws.send(json.dumps({"type": "eof", "eof": True}))
+            except Exception:
+                self._failed = True
+
+            if not self._failed and not self._final_event.is_set():
+                self._final_event.wait(timeout=max(0.05, float(wait_timeout_s)))
+
+        self.close()
+        if self._recv_thread is not None and self._recv_thread.is_alive():
+            self._recv_thread.join(timeout=0.3)
+
+        with self._state_lock:
+            if self._final_texts:
+                return _polish_transcript(" ".join(self._final_texts))
+            if not self._failed and self._latest_text:
+                return self._latest_text
+        return ""
+
+    def close(self) -> None:
+        self._stop.set()
+        self._closed = True
+        ws_cm = self._ws_cm
+        ws = self._ws
+        self._ws_cm = None
+        self._ws = None
+        if ws_cm is not None:
+            try:
+                ws_cm.__exit__(None, None, None)
+                return
+            except Exception:
+                pass
+        if ws is not None:
+            try:
+                ws.close()
+            except Exception:
+                pass
+
+
+class VoiceIO:
+    """Full-duplex PipeWire microphone recorder (VAD + WebSocket/HTTP Whisper STT) + barge-in TTS."""
+
+    def __init__(
+        self,
+        stt_url: str,
+        tts_url: str,
+        stt_ws_url: Optional[str] = None,
+        *,
+        partial_interval_s: float = DEFAULT_PARTIAL_INTERVAL_S,
+        ws_connect_timeout_s: float = 0.8,
+        ws_connector: Optional[Callable[..., Any]] = None,
+    ) -> None:
         self.stt_url = stt_url
         self.tts_url = tts_url
+        self._explicit_stt_ws_url = stt_ws_url
+        self.default_partial_interval_s = max(0.15, float(partial_interval_s))
+        self.ws_connect_timeout_s = max(0.1, float(ws_connect_timeout_s))
+        self._ws_connector = ws_connector
+        self.last_stt_transport: str = "http"
         self._rec_proc: Optional[subprocess.Popen] = None
         self._tts_proc: Optional[subprocess.Popen] = None
         self._watch_proc: Optional[subprocess.Popen] = None
@@ -136,6 +408,17 @@ class VoiceIO:
         self._speaking = False
         self._tts_gen = 0
         self._lock = threading.Lock()
+
+    @property
+    def stt_ws_url(self) -> str:
+        """Return configured WebSocket streaming STT URL (explicit arg or AWDIVE_STT_WS_URL env)."""
+        if self._explicit_stt_ws_url is not None:
+            return str(self._explicit_stt_ws_url).strip()
+        return str(os.environ.get(STT_WS_ENV_VAR) or "").strip()
+
+    @stt_ws_url.setter
+    def stt_ws_url(self, value: Optional[str]) -> None:
+        self._explicit_stt_ws_url = value
 
     @property
     def is_listening(self) -> bool:
@@ -283,6 +566,8 @@ class VoiceIO:
         partial_window_s: float = DEFAULT_PARTIAL_WINDOW_S,
         speech_rms_threshold: float = SPEECH_RMS_THRESHOLD,
         continuous: bool = False,
+        stt_ws_url: Optional[str] = None,
+        stream_frame_bytes: int = STREAM_FRAME_BYTES,
     ) -> bool:
         if self._listening:
             self.stop_listening()
@@ -297,11 +582,18 @@ class VoiceIO:
         self._stop_rec.clear()
         self._listening = True
 
+        effective_partial_interval_s = (
+            self.default_partial_interval_s
+            if (partial_interval_s == DEFAULT_PARTIAL_INTERVAL_S and self.default_partial_interval_s != DEFAULT_PARTIAL_INTERVAL_S)
+            else max(0.1, float(partial_interval_s))
+        )
+        target_ws_url = str(stt_ws_url).strip() if stt_ws_url is not None else self.stt_ws_url
+
         def _capture() -> None:
             pcm_chunks = bytearray()
             sample_rate = SAMPLE_RATE
             bytes_per_sec = sample_rate * 2
-            chunk_bytes = CHUNK_BYTES  # 100ms of s16le mono
+            chunk_bytes = CHUNK_BYTES  # 100ms of s16le mono for <100ms RMS barge-in
             speech_detected = False
             speech_start_byte = 0
             speech_accum_s = 0.0
@@ -318,10 +610,31 @@ class VoiceIO:
             partial_dedup = PartialTranscriptDeduplicator()
             partial_worker: Optional[threading.Thread] = None
 
+            ws_session: Optional[StreamingSTTSession] = None
+            ws_active = False
+            transport = "http"
+
+            if target_ws_url:
+                cand = StreamingSTTSession(
+                    target_ws_url,
+                    on_partial=on_partial_transcript,
+                    dedup=partial_dedup,
+                    dedup_lock=partial_lock,
+                    frame_bytes=stream_frame_bytes,
+                    connect_timeout_s=self.ws_connect_timeout_s,
+                    ws_connector=self._ws_connector,
+                )
+                if cand.connect():
+                    ws_session = cand
+                    ws_active = True
+                    transport = "ws"
+                else:
+                    transport = "ws->http-fallback"
+
             if on_partial_transcript is not None:
                 def _partial_loop() -> None:
                     while not partial_stop.is_set():
-                        partial_wakeup.wait(timeout=0.2)
+                        partial_wakeup.wait(timeout=0.15)
                         partial_wakeup.clear()
                         if partial_stop.is_set():
                             break
@@ -381,6 +694,13 @@ class VoiceIO:
                     pcm_chunks.extend(data)
                     chunk_s = len(data) / bytes_per_sec
 
+                    # Stream 250ms PCM frames directly when WebSocket STT is active;
+                    # drop seamlessly back to HTTP sliding-window partials on any WS error.
+                    if ws_active and ws_session is not None:
+                        if not ws_session.send_pcm(data) or ws_session.failed:
+                            ws_active = False
+                            transport = "ws->http-fallback"
+
                     rms = _pcm_rms(data)
                     level = min(1.0, rms * 8.5)
                     try:
@@ -414,9 +734,15 @@ class VoiceIO:
                                 except Exception:
                                     pass
 
-                        # Non-blocking incremental sliding-window partial STT dispatch
-                        if on_partial_transcript is not None and (speech_accum_s + 1e-6) >= partial_min_speech_s:
-                            if (not partial_dispatched) or ((since_last_partial_s + 1e-6) >= partial_interval_s):
+                        # Non-blocking incremental sliding-window partial STT dispatch (HTTP engine)
+                        if (
+                            not ws_active
+                            and on_partial_transcript is not None
+                            and (speech_accum_s + 1e-6) >= partial_min_speech_s
+                        ):
+                            if (not partial_dispatched) or (
+                                (since_last_partial_s + 1e-6) >= effective_partial_interval_s
+                            ):
                                 partial_dispatched = True
                                 since_last_partial_s = 0.0
                                 pre_roll = int(bytes_per_sec * 0.3)
@@ -465,13 +791,29 @@ class VoiceIO:
                 except Exception:
                     pass
 
-            # Encode WAV & transcribe if we captured meaningful audio
-            if len(pcm_chunks) >= sample_rate * 2 * 0.35:
+            # Finalize transcript via WebSocket if active, else transparently fall back to HTTP Whisper
+            final_txt = ""
+            if ws_active and ws_session is not None and not ws_session.failed:
+                try:
+                    final_txt = ws_session.finish()
+                except Exception:
+                    final_txt = ""
+                if not final_txt and len(pcm_chunks) >= sample_rate * 2 * 0.35:
+                    transport = "ws->http-fallback"
+            elif ws_session is not None:
+                ws_session.close()
+
+            if not final_txt and len(pcm_chunks) >= sample_rate * 2 * 0.35:
                 try:
                     wav_bytes = _pcm_to_wav(bytes(pcm_chunks), sample_rate)
-                    txt = self.transcribe_wav(wav_bytes)
-                    if txt:
-                        on_transcript(txt)
+                    final_txt = self.transcribe_wav(wav_bytes)
+                except Exception:
+                    final_txt = ""
+
+            self.last_stt_transport = transport
+            if final_txt:
+                try:
+                    on_transcript(final_txt)
                 except Exception:
                     pass
             try:

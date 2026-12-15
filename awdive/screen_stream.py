@@ -21,6 +21,7 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 from .atspi_tree import collect_atspi_elements
+from .dirty_tiles import DEFAULT_DIFF_THRESHOLD, DEFAULT_MAX_CROPS, DirtyTileTracker
 from .wayland_input import get_cursor_pos, get_focused_monitor, hypr_env, hyprctl, monitor_logical_bounds
 
 _RT_DIR = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
@@ -648,6 +649,9 @@ class ScreenFrame:
     capture_backend: str = "grim"
     privacy_masked_count: int = 0
     scoped_window: Optional[str] = None
+    dirty_rects: List[Dict[str, Any]] = field(default_factory=list)
+    dirty_crops: List[Dict[str, Any]] = field(default_factory=list)
+    dirty_pct: float = 100.0
 
 
 class LiveScreenStream:
@@ -661,6 +665,8 @@ class LiveScreenStream:
         *,
         privacy_mask: bool = True,
         scope_window: Optional[str] = None,
+        dirty_threshold: float = DEFAULT_DIFF_THRESHOLD,
+        max_dirty_crops: int = DEFAULT_MAX_CROPS,
     ) -> None:
         self._fps = max(1.0, min(10.0, float(fps)))
         self._max_dim = max(512, min(1600, int(max_dim)))
@@ -668,10 +674,16 @@ class LiveScreenStream:
         self._privacy_mask = bool(privacy_mask)
         self._scope_window = self._normalize_scope(scope_window)
         self._lock = threading.Lock()
+        self._dirty_lock = threading.Lock()
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._latest: Optional[ScreenFrame] = None
         self._prev_thumb: Optional[np.ndarray] = None
+        self._dirty_tracker = DirtyTileTracker(
+            diff_threshold=dirty_threshold,
+            max_crops=max_dirty_crops,
+        )
+        self._last_frame_key: Optional[Tuple[str, Optional[str]]] = None
         self._frames_captured = 0
         self._last_capture_ms = 0.0
         self._backend_capture_ms = 0.0
@@ -679,6 +691,9 @@ class LiveScreenStream:
         self._last_atspi_ms = 0.0
         self._last_atspi_count = 0
         self._last_privacy_masked = 0
+        self._last_dirty_pct = 100.0
+        self._last_dirty_rect_count = 0
+        self._last_dirty_ms = 0.0
         self._screencopy = WaylandScreencopyClient()
 
     @staticmethod
@@ -694,6 +709,9 @@ class LiveScreenStream:
         with self._lock:
             self._scope_window = val
             self._prev_thumb = None
+        with self._dirty_lock:
+            self._dirty_tracker.reset()
+            self._last_frame_key = None
         return val
 
     def set_privacy_mask(self, enabled: bool) -> bool:
@@ -712,6 +730,7 @@ class LiveScreenStream:
         privacy_mask: Optional[bool] = None,
         scope_window: Optional[str] = None,
     ) -> None:
+        reset_dirty = False
         with self._lock:
             if fps is not None:
                 self._fps = max(1.0, min(10.0, float(fps)))
@@ -722,7 +741,15 @@ class LiveScreenStream:
             if privacy_mask is not None:
                 self._privacy_mask = bool(privacy_mask)
             if scope_window is not None:
-                self._scope_window = self._normalize_scope(scope_window)
+                new_scope = self._normalize_scope(scope_window)
+                if new_scope != self._scope_window:
+                    self._scope_window = new_scope
+                    self._prev_thumb = None
+                    reset_dirty = True
+        if reset_dirty:
+            with self._dirty_lock:
+                self._dirty_tracker.reset()
+                self._last_frame_key = None
 
     def _capture_raw_image(self, mon_name: str, quality: int) -> Tuple[Optional[Image.Image], str, float]:
         """Capture monitor pixels via zwlr_screencopy_manager_v1, falling back to grim."""
@@ -846,20 +873,33 @@ class LiveScreenStream:
                     )
                     matched_scope_name = str(scoped_win.get("class") or scoped_win.get("title") or scope_target)
 
-            orig_w, orig_h = im.size
+            hi_res_im = im
+            orig_w, orig_h = hi_res_im.size
             if max(orig_w, orig_h) > max_dim:
-                im.thumbnail((max_dim, max_dim), Image.Resampling.BILINEAR)
-            w, h = im.size
+                scale = max_dim / float(max(orig_w, orig_h))
+                new_w = max(1, int(round(orig_w * scale)))
+                new_h = max(1, int(round(orig_h * scale)))
+                im_scaled = hi_res_im.resize((new_w, new_h), Image.Resampling.BILINEAR)
+            else:
+                im_scaled = hi_res_im
+            w, h = im_scaled.size
             out = io.BytesIO()
-            im.save(out, format="JPEG", quality=quality, optimize=False)
+            im_scaled.save(out, format="JPEG", quality=quality, optimize=False)
             scaled_jpg = out.getvalue()
 
-            # Compute fast perceptual delta on 128x80 grayscale thumbnail
-            thumb = np.asarray(im.resize((128, 80), Image.Resampling.BILINEAR).convert("L"), dtype=np.float32)
-            delta = 100.0
-            if self._prev_thumb is not None and self._prev_thumb.shape == thumb.shape:
-                delta = float(np.mean(np.abs(thumb - self._prev_thumb)))
-            self._prev_thumb = thumb
+            # Compute fast perceptual dirty tiles on 128x80 grayscale thumbnail + 32-aligned hi-res crops
+            frame_key = (mon_name, matched_scope_name)
+            with self._dirty_lock:
+                if self._last_frame_key is not None and self._last_frame_key != frame_key:
+                    self._dirty_tracker.reset()
+                self._last_frame_key = frame_key
+                dirty_res = self._dirty_tracker.update(im_scaled, full_image=hi_res_im, extract_crops=True)
+                self._prev_thumb = self._dirty_tracker.prev_thumb
+            delta = dirty_res.delta_score
+            dirty_rects = dirty_res.dirty_rects
+            dirty_crops = dirty_res.dirty_crops
+            dirty_pct = dirty_res.dirty_pct
+            dirty_ms = dirty_res.elapsed_ms
         except Exception:
             return None
 
@@ -910,6 +950,9 @@ class LiveScreenStream:
             capture_backend=backend,
             privacy_masked_count=privacy_masked_count,
             scoped_window=matched_scope_name,
+            dirty_rects=dirty_rects,
+            dirty_crops=dirty_crops,
+            dirty_pct=dirty_pct,
         )
         total_ms = round((time.monotonic() - t0) * 1000.0, 1)
         with self._lock:
@@ -921,6 +964,9 @@ class LiveScreenStream:
             self._last_atspi_ms = atspi_ms
             self._last_atspi_count = len(atspi_elements)
             self._last_privacy_masked = privacy_masked_count
+            self._last_dirty_pct = dirty_pct
+            self._last_dirty_rect_count = len(dirty_rects)
+            self._last_dirty_ms = dirty_ms
         return frame
 
     def start(self) -> None:
@@ -961,6 +1007,9 @@ class LiveScreenStream:
                 "backend_capture_ms": self._backend_capture_ms,
                 "capture_backend": self._capture_backend,
                 "latest_delta": self._latest.delta_score if self._latest else 0.0,
+                "dirty_pct": self._latest.dirty_pct if self._latest else self._last_dirty_pct,
+                "dirty_rect_count": len(self._latest.dirty_rects) if self._latest else self._last_dirty_rect_count,
+                "dirty_ms": self._last_dirty_ms,
                 "privacy_mask": self._privacy_mask,
                 "privacy_masked_count": self._last_privacy_masked,
                 "scope_window": self._scope_window,
