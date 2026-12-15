@@ -1,4 +1,4 @@
-"""Unit tests for AitherDive (config, theme sync, JSON planner parsing, safety guardrails, Wayland wire packing)."""
+"""Unit tests for awdive (config, theme sync, JSON planner parsing, safety guardrails, Wayland wire packing)."""
 from __future__ import annotations
 
 import json
@@ -11,16 +11,16 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from awnix_aitherdive.agent_engine import _extract_json_obj, is_high_risk_action
-from awnix_aitherdive.config import hex_to_rgb01, load_config, load_os_theme, save_config
-from awnix_aitherdive.voice_io import _polish_transcript
-from awnix_aitherdive.wayland_input import _generate_xkb_keymap_bytes, _pack_wl_str, _wl_msg
+from awdive.agent_engine import _extract_json_obj, is_high_risk_action
+from awdive.config import hex_to_rgb01, load_config, load_os_theme, save_config
+from awdive.voice_io import _polish_transcript
+from awdive.wayland_input import _generate_xkb_keymap_bytes, _pack_wl_str, _wl_msg
 
 
-class TestAitherDiveCore(unittest.TestCase):
+class TestAwdiveCore(unittest.TestCase):
     def test_config_roundtrip(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            p = Path(td) / "aitherdive.json"
+            p = Path(td) / "awdive.json"
             save_config({"cursor_speed": "smooth", "mode": "guide"}, path=p)
             loaded = load_config(path=p)
             self.assertEqual(loaded["cursor_speed"], "smooth")
@@ -51,7 +51,7 @@ class TestAitherDiveCore(unittest.TestCase):
         self.assertIsNone(is_high_risk_action({"type": "annotate", "shapes": []}))
 
     def test_voice_lexicon_polish(self) -> None:
-        self.assertEqual(_polish_transcript("open aether dive on uprise os"), "open AitherDive on UprizeOS")
+        self.assertEqual(_polish_transcript("open aether dive on uprise os"), "open awdive on UprizeOS")
         self.assertEqual(_polish_transcript("Thank you."), "")
 
     def test_wayland_wire_packing(self) -> None:

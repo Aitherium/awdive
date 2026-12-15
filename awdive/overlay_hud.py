@@ -1,8 +1,8 @@
-"""GTK4 + Gtk4LayerShell Dual-Layer Visual Engine for awnix-aitherdive.
+"""GTK4 + Gtk4LayerShell Dual-Layer Visual Engine for awdive.
 
 Layer 1: Full-screen 100% click-through Cairo annotation & active-border overlay
          (circles, boxes, curved arrows, tutor text cards, click ripples, cursor aura).
-Layer 2: Top-center Obsidian DarkGlass AitherDive HUD pill synced live to
+Layer 2: Top-center Obsidian DarkGlass awdive HUD pill synced live to
          awnix / AitherOS / UprizeOS theme tokens (~/.config/awnix/theme/darkglass-live.json).
 """
 from __future__ import annotations
@@ -52,21 +52,21 @@ window, .background {{
     color: {fg};
     font-family: "Inter", "JetBrains Mono", "Symbols Nerd Font Mono", sans-serif;
 }}
-.aitherdive-shell {{
+.awdive-shell {{
     background: rgba(9, 12, 16, 0.92);
     border: 1px solid {acc_rgba};
     border-radius: 18px;
     padding: 8px 12px;
     box-shadow: 0 14px 44px rgba(0, 0, 0, 0.72);
 }}
-.aitherdive-shell.active {{
+.awdive-shell.active {{
     border: 1.5px solid {accent};
     box-shadow: 0 0 24px {acc_soft}, 0 14px 44px rgba(0, 0, 0, 0.78);
 }}
-.aitherdive-shell.paused {{
+.awdive-shell.paused {{
     border: 1.5px solid {warn};
 }}
-.aitherdive-brand {{
+.awdive-brand {{
     background: {acc_soft};
     color: {accent};
     border: 1px solid {acc_rgba};
@@ -76,7 +76,7 @@ window, .background {{
     font-weight: 800;
     letter-spacing: 0.7px;
 }}
-.aitherdive-entry {{
+.awdive-entry {{
     background: rgba(255, 255, 255, 0.05);
     color: {fg};
     border: 1px solid rgba(255, 255, 255, 0.12);
@@ -85,11 +85,11 @@ window, .background {{
     min-width: 340px;
     font-size: 13px;
 }}
-.aitherdive-entry:focus-within {{
+.awdive-entry:focus-within {{
     border-color: {accent};
     background: rgba(255, 255, 255, 0.08);
 }}
-.aitherdive-btn {{
+.awdive-btn {{
     background: rgba(255, 255, 255, 0.06);
     color: {fg_dim};
     border: 1px solid rgba(255, 255, 255, 0.10);
@@ -99,55 +99,55 @@ window, .background {{
     font-weight: 600;
     min-height: 28px;
 }}
-.aitherdive-btn:hover {{
+.awdive-btn:hover {{
     background: rgba(255, 255, 255, 0.12);
     color: {fg};
 }}
-.aitherdive-btn.accent {{
+.awdive-btn.accent {{
     background: {acc_soft};
     color: {accent};
     border-color: {acc_rgba};
 }}
-.aitherdive-btn.guide {{
+.awdive-btn.guide {{
     background: {acc_alt_soft};
     color: {accent_alt};
     border-color: {accent_alt};
 }}
-.aitherdive-btn.mic-live {{
+.awdive-btn.mic-live {{
     background: rgba(251, 113, 133, 0.25);
     color: {urgent};
     border-color: {urgent};
 }}
-.aitherdive-btn.stop {{
+.awdive-btn.stop {{
     background: rgba(251, 113, 133, 0.16);
     color: {urgent};
     border-color: rgba(251, 113, 133, 0.45);
 }}
-.aitherdive-btn.resume {{
+.awdive-btn.resume {{
     background: rgba(245, 158, 11, 0.20);
     color: {warn};
     border-color: {warn};
 }}
-.aitherdive-status-row {{
+.awdive-status-row {{
     margin-top: 5px;
     padding: 0 4px;
 }}
-.aitherdive-status-text {{
+.awdive-status-text {{
     color: {fg_dim};
     font-size: 11.5px;
 }}
-.aitherdive-hint {{
+.awdive-hint {{
     color: rgba(203, 213, 225, 0.52);
     font-size: 10.5px;
 }}
-.aitherdive-confirm-bar {{
+.awdive-confirm-bar {{
     margin-top: 7px;
     padding: 8px 10px;
     background: rgba(245, 158, 11, 0.13);
     border: 1px solid rgba(245, 158, 11, 0.55);
     border-radius: 12px;
 }}
-.aitherdive-confirm-label {{
+.awdive-confirm-label {{
     color: #fde68a;
     font-size: 12px;
     font-weight: 600;
@@ -174,7 +174,7 @@ def _rounded_rect(cr: cairo.Context, x: float, y: float, w: float, h: float, r: 
 
 
 class AnnotationOverlayWindow(Gtk.Window):
-    """Full-screen 100% click-through LayerShell overlay for AitherDive visuals & screen aura."""
+    """Full-screen 100% click-through LayerShell overlay for awdive visuals & screen aura."""
 
     def __init__(self, theme: Dict[str, Any]) -> None:
         super().__init__()
@@ -191,7 +191,7 @@ class AnnotationOverlayWindow(Gtk.Window):
         self.set_resizable(True)
         self.set_focusable(False)
         self.set_can_target(False)
-        self.set_title("AitherOS AitherDive Overlay")
+        self.set_title("AitherOS awdive Overlay")
         try:
             from .wayland_input import monitor_logical_bounds
             _ox, _oy, lw, lh, _sc = monitor_logical_bounds()
@@ -200,7 +200,7 @@ class AnnotationOverlayWindow(Gtk.Window):
             pass
 
         LayerShell.init_for_window(self)
-        LayerShell.set_namespace(self, "awnix-aitherdive-overlay")
+        LayerShell.set_namespace(self, "awdive-overlay")
         LayerShell.set_layer(self, LayerShell.Layer.OVERLAY)
         LayerShell.set_keyboard_mode(self, LayerShell.KeyboardMode.NONE)
         LayerShell.set_exclusive_zone(self, -1)
@@ -315,7 +315,7 @@ class AnnotationOverlayWindow(Gtk.Window):
         alt = self._theme.get("accent_alt_rgb", (0.976, 0.451, 0.086))
         warn = self._theme.get("warn_rgb", (0.96, 0.62, 0.04))
 
-        # 1. Active AitherDive Screen Edge Glow
+        # 1. Active awdive Screen Edge Glow
         if self._active_border or self._paused_border:
             c1 = warn if self._paused_border else acc
             c2 = warn if self._paused_border else alt
@@ -364,7 +364,7 @@ class AnnotationOverlayWindow(Gtk.Window):
             if rip.get("label") and age < 0.7:
                 self._draw_label_pill(cr, rx, ry - 18, str(rip["label"])[:36], acc)
 
-        # 4. On-Screen AitherDive Visual Annotations (circle, box, arrow, text)
+        # 4. On-Screen awdive Visual Annotations (circle, box, arrow, text)
         for sh in self._shapes:
             kind = str(sh.get("kind") or "circle").lower()
             rgb = hex_to_rgb01(str(sh.get("color") or ""), acc) if sh.get("color") else acc
@@ -440,8 +440,8 @@ class AnnotationOverlayWindow(Gtk.Window):
                 self._draw_label_pill(cr, lx, ly + 26.0, label[:90], rgb)
 
 
-class AitherDiveHudWindow(Gtk.Window):
-    """Top-center floating AitherDive Glass Pill HUD with voice, text, mode, settings & safety confirm."""
+class AwdiveHudWindow(Gtk.Window):
+    """Top-center floating awdive Glass Pill HUD with voice, text, mode, settings & safety confirm."""
 
     def __init__(
         self,
@@ -455,9 +455,13 @@ class AitherDiveHudWindow(Gtk.Window):
         on_confirm: Callable[[bool], None],
         on_settings_change: Callable[[Dict[str, Any]], None],
         on_clear_annotations: Callable[[], None],
+        on_scope_toggle: Optional[Callable[[bool], None]] = None,
+        is_global_submap_active: Optional[Callable[[], bool]] = None,
     ) -> None:
         super().__init__()
         self._cfg = dict(cfg)
+        self._cfg.setdefault("privacy_mask", True)
+        self._cfg.setdefault("scope_window", "")
         self._theme = theme
         self._on_submit = on_submit
         self._on_mic_toggle = on_mic_toggle
@@ -466,15 +470,18 @@ class AitherDiveHudWindow(Gtk.Window):
         self._on_confirm = on_confirm
         self._on_settings_change = on_settings_change
         self._on_clear_annotations = on_clear_annotations
+        self._on_scope_toggle = on_scope_toggle
+        self._is_global_submap_active = is_global_submap_active
         self._last_esc_ts = 0.0
         self._active = False
+        self._syncing_ui = False
 
         self.set_decorated(False)
         self.set_resizable(False)
-        self.set_title("AitherOS AitherDive")
+        self.set_title("AitherOS awdive")
 
         LayerShell.init_for_window(self)
-        LayerShell.set_namespace(self, "awnix-aitherdive-hud")
+        LayerShell.set_namespace(self, "awdive-hud")
         LayerShell.set_layer(self, LayerShell.Layer.OVERLAY)
         LayerShell.set_anchor(self, LayerShell.Edge.TOP, True)
         LayerShell.set_margin(self, LayerShell.Edge.TOP, 14)
@@ -494,7 +501,7 @@ class AitherDiveHudWindow(Gtk.Window):
         self.add_controller(key_ctrl)
 
         self._shell = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
-        self._shell.add_css_class("aitherdive-shell")
+        self._shell.add_css_class("awdive-shell")
         self.set_child(self._shell)
 
         # Row 1: Brand + Entry + Mic + Mode + Tier + Settings + Resume + Stop
@@ -502,91 +509,91 @@ class AitherDiveHudWindow(Gtk.Window):
         self._shell.append(row1)
 
         self._brand_lbl = Gtk.Label()
-        self._brand_lbl.add_css_class("aitherdive-brand")
+        self._brand_lbl.add_css_class("awdive-brand")
         row1.append(self._brand_lbl)
 
         self._entry = Gtk.Entry()
-        self._entry.add_css_class("aitherdive-entry")
-        self._entry.set_placeholder_text("Tell AitherDive what to do or show… (Enter to run · Esc×2 abort)")
+        self._entry.add_css_class("awdive-entry")
+        self._entry.set_placeholder_text("Tell awdive what to do or show… (Enter to run · Esc×2 abort)")
         self._entry.set_hexpand(True)
         self._entry.connect("activate", self._handle_entry_activate)
         row1.append(self._entry)
 
         self._mic_btn = Gtk.Button(label="🎙 Voice")
-        self._mic_btn.add_css_class("aitherdive-btn")
-        self._mic_btn.set_tooltip_text("Speak to AitherDive (local Whisper STT) — can interrupt mid-task")
+        self._mic_btn.add_css_class("awdive-btn")
+        self._mic_btn.set_tooltip_text("Speak to awdive (local Whisper STT) — can interrupt mid-task")
         self._mic_btn.connect("clicked", lambda *_: self._on_mic_toggle())
         row1.append(self._mic_btn)
 
         self._mode_btn = Gtk.Button()
-        self._mode_btn.add_css_class("aitherdive-btn")
+        self._mode_btn.add_css_class("awdive-btn")
         self._mode_btn.set_tooltip_text("Switch between Drive (autonomous control) and Guide (on-screen annotations only)")
         self._mode_btn.connect("clicked", self._toggle_mode)
         row1.append(self._mode_btn)
 
         self._tier_btn = Gtk.Button()
-        self._tier_btn.add_css_class("aitherdive-btn")
+        self._tier_btn.add_css_class("awdive-btn")
         self._tier_btn.set_tooltip_text("Toggle Fastest vs Balanced vision tier")
         self._tier_btn.connect("clicked", self._toggle_tier)
         row1.append(self._tier_btn)
 
         # Settings popover button
         self._settings_btn = Gtk.MenuButton(label="⚙")
-        self._settings_btn.add_css_class("aitherdive-btn")
-        self._settings_btn.set_tooltip_text("AitherDive settings: cursor speed, overlay colors, safety pause")
+        self._settings_btn.add_css_class("awdive-btn")
+        self._settings_btn.set_tooltip_text("awdive settings: cursor speed, overlay colors, safety pause")
         self._settings_btn.set_popover(self._build_settings_popover())
         row1.append(self._settings_btn)
 
         self._resume_btn = Gtk.Button(label="▶ Resume")
-        self._resume_btn.add_css_class("aitherdive-btn")
+        self._resume_btn.add_css_class("awdive-btn")
         self._resume_btn.add_css_class("resume")
         self._resume_btn.set_visible(False)
         self._resume_btn.connect("clicked", lambda *_: self._on_resume())
         row1.append(self._resume_btn)
 
         self._stop_btn = Gtk.Button(label="■ Stop")
-        self._stop_btn.add_css_class("aitherdive-btn")
+        self._stop_btn.add_css_class("awdive-btn")
         self._stop_btn.add_css_class("stop")
-        self._stop_btn.set_tooltip_text("Stop AitherDive (or press Esc twice / move physical mouse)")
+        self._stop_btn.set_tooltip_text("Stop awdive (or press Esc twice / move physical mouse)")
         self._stop_btn.connect("clicked", self._handle_stop_click)
         row1.append(self._stop_btn)
 
         # Row 2: Live Status + Hints
         row2 = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
-        row2.add_css_class("aitherdive-status-row")
+        row2.add_css_class("awdive-status-row")
         self._shell.append(row2)
 
         self._status_lbl = Gtk.Label(label="Ready · Press Ctrl+Space anytime")
-        self._status_lbl.add_css_class("aitherdive-status-text")
+        self._status_lbl.add_css_class("awdive-status-text")
         self._status_lbl.set_xalign(0.0)
         self._status_lbl.set_hexpand(True)
         self._status_lbl.set_ellipsize(3)  # PANGO_ELLIPSIZE_END
         row2.append(self._status_lbl)
 
         self._hint_lbl = Gtk.Label(label="Move mouse = takeover · Esc×2 = abort · Ctrl+Space = toggle")
-        self._hint_lbl.add_css_class("aitherdive-hint")
+        self._hint_lbl.add_css_class("awdive-hint")
         row2.append(self._hint_lbl)
 
         # Row 3: High-Impact Action Confirmation Bar (hidden unless awaiting confirm)
         self._confirm_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        self._confirm_bar.add_css_class("aitherdive-confirm-bar")
+        self._confirm_bar.add_css_class("awdive-confirm-bar")
         self._confirm_bar.set_visible(False)
         self._shell.append(self._confirm_bar)
 
         self._confirm_lbl = Gtk.Label(label="High-impact action paused")
-        self._confirm_lbl.add_css_class("aitherdive-confirm-label")
+        self._confirm_lbl.add_css_class("awdive-confirm-label")
         self._confirm_lbl.set_xalign(0.0)
         self._confirm_lbl.set_hexpand(True)
         self._confirm_bar.append(self._confirm_lbl)
 
         allow_btn = Gtk.Button(label="✓ Allow Now")
-        allow_btn.add_css_class("aitherdive-btn")
+        allow_btn.add_css_class("awdive-btn")
         allow_btn.add_css_class("accent")
         allow_btn.connect("clicked", lambda *_: self._on_confirm(True))
         self._confirm_bar.append(allow_btn)
 
         deny_btn = Gtk.Button(label="✕ Cancel")
-        deny_btn.add_css_class("aitherdive-btn")
+        deny_btn.add_css_class("awdive-btn")
         deny_btn.add_css_class("stop")
         deny_btn.connect("clicked", lambda *_: self._on_confirm(False))
         self._confirm_bar.append(deny_btn)
@@ -598,7 +605,7 @@ class AitherDiveHudWindow(Gtk.Window):
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         pop.set_child(box)
 
-        title = Gtk.Label(label="AitherDive Settings")
+        title = Gtk.Label(label="awdive Settings")
         title.set_xalign(0.0)
         box.append(title)
 
@@ -607,7 +614,7 @@ class AitherDiveHudWindow(Gtk.Window):
         cs_row.append(Gtk.Label(label="Cursor:"))
         for spd in ("smooth", "fast", "instant"):
             b = Gtk.Button(label=spd.capitalize())
-            b.add_css_class("aitherdive-btn")
+            b.add_css_class("awdive-btn")
             b.connect("clicked", lambda _b, s=spd: self._set_opt("cursor_speed", s))
             cs_row.append(b)
         box.append(cs_row)
@@ -617,7 +624,7 @@ class AitherDiveHudWindow(Gtk.Window):
         oc_row.append(Gtk.Label(label="Aura:"))
         for key in ("auto", "uprize", "aither", "amber", "rose", "violet"):
             b = Gtk.Button(label=key.capitalize())
-            b.add_css_class("aitherdive-btn")
+            b.add_css_class("awdive-btn")
             b.connect("clicked", lambda _b, k=key: self._set_opt("overlay_color", k))
             oc_row.append(b)
         box.append(oc_row)
@@ -633,12 +640,38 @@ class AitherDiveHudWindow(Gtk.Window):
         hr_chk.connect("toggled", lambda w: self._set_opt("require_confirm_high_risk", w.get_active()))
         box.append(hr_chk)
 
+        self._privacy_chk = Gtk.CheckButton(label="Privacy Shield (mask secrets)")
+        self._privacy_chk.set_active(bool(self._cfg.get("privacy_mask", True)))
+        self._privacy_chk.connect("toggled", self._handle_privacy_toggled)
+        box.append(self._privacy_chk)
+
+        self._scope_btn = Gtk.ToggleButton(label="Scope to Active Window")
+        self._scope_btn.add_css_class("awdive-btn")
+        self._scope_btn.set_tooltip_text("Restrict vision capture to the currently active window")
+        self._scope_btn.set_active(bool(str(self._cfg.get("scope_window") or "").strip()))
+        self._scope_btn.connect("toggled", self._handle_scope_toggled)
+        box.append(self._scope_btn)
+
         clr_btn = Gtk.Button(label="Clear On-Screen Annotations")
-        clr_btn.add_css_class("aitherdive-btn")
+        clr_btn.add_css_class("awdive-btn")
         clr_btn.connect("clicked", lambda *_: (self._on_clear_annotations(), pop.popdown()))
         box.append(clr_btn)
 
         return pop
+
+    def _handle_privacy_toggled(self, widget: Gtk.CheckButton) -> None:
+        if self._syncing_ui:
+            return
+        self._set_opt("privacy_mask", bool(widget.get_active()))
+
+    def _handle_scope_toggled(self, widget: Gtk.ToggleButton) -> None:
+        if self._syncing_ui:
+            return
+        enabled = bool(widget.get_active())
+        if self._on_scope_toggle:
+            self._on_scope_toggle(enabled)
+        else:
+            self._set_opt("scope_window", "active" if enabled else "")
 
     def _set_opt(self, key: str, value: Any) -> None:
         self._cfg[key] = value
@@ -669,8 +702,11 @@ class AitherDiveHudWindow(Gtk.Window):
 
     def _on_key_pressed(self, _ctrl: Gtk.EventControllerKey, keyval: int, _kc: int, _state: Gdk.ModifierType) -> bool:
         if keyval == Gdk.KEY_Escape:
+            # When the global awdive_active Hyprland submap is active, Escape is routed via esc-tap
+            if self._is_global_submap_active and self._is_global_submap_active():
+                return True
             now = time.monotonic()
-            if (now - self._last_esc_ts) <= 0.50:
+            if (now - self._last_esc_ts) <= 0.55:
                 # Double-Escape: hard abort immediately!
                 self._last_esc_ts = 0.0
                 self._on_stop()
@@ -681,14 +717,19 @@ class AitherDiveHudWindow(Gtk.Window):
             if not self._active:
                 self.hide()
                 return True
-            self._status_lbl.set_text("Press Esc again to abort immediately")
+            self._status_lbl.set_text("Press Esc again to abort")
             return True
         return False
+
+    def show_notice(self, text: str) -> None:
+        self._status_lbl.set_text(str(text))
+        if not self.get_visible():
+            self.present()
 
     def _refresh_labels(self) -> None:
         glyph = str(self._theme.get("kicker_glyph") or "◆")
         brand = str(self._theme.get("kicker_brand") or "AITHEROS")
-        self._brand_lbl.set_text(f"{glyph} {brand} · AITHERDIVE")
+        self._brand_lbl.set_text(f"{glyph} {brand} · AWDIVE")
 
         mode = str(self._cfg.get("mode") or "drive")
         self._mode_btn.remove_css_class("accent")
@@ -703,9 +744,36 @@ class AitherDiveHudWindow(Gtk.Window):
         tier = str(self._cfg.get("speed_tier") or "fastest")
         self._tier_btn.set_label("Fastest" if tier == "fastest" else "Balanced")
 
+        privacy_on = bool(self._cfg.get("privacy_mask", True))
+        scope = str(self._cfg.get("scope_window") or "").strip()
+        self._syncing_ui = True
+        try:
+            if hasattr(self, "_privacy_chk"):
+                self._privacy_chk.set_active(privacy_on)
+            if hasattr(self, "_scope_btn"):
+                self._scope_btn.set_active(bool(scope))
+                self._scope_btn.remove_css_class("accent")
+                if scope:
+                    self._scope_btn.set_label(f"Scoped: {scope[:22]} (Clear)")
+                    self._scope_btn.add_css_class("accent")
+                else:
+                    self._scope_btn.set_label("Scope to Active Window")
+        finally:
+            self._syncing_ui = False
+
+        hint_parts: List[str] = []
+        if scope:
+            hint_parts.append(f"Scope: {scope[:18]}")
+        if not privacy_on:
+            hint_parts.append("Privacy Shield OFF")
+        hint_parts.append("Move mouse = takeover · Esc×2 = abort · Ctrl+Space = toggle")
+        self._hint_lbl.set_text(" · ".join(hint_parts))
+
     def apply_theme(self, theme: Dict[str, Any], cfg: Dict[str, Any]) -> None:
         self._theme = theme
         self._cfg = dict(cfg)
+        self._cfg.setdefault("privacy_mask", True)
+        self._cfg.setdefault("scope_window", "")
         self._css_provider.load_from_data(_build_hud_css(theme))
         self._refresh_labels()
 

@@ -11,13 +11,18 @@ from typing import Any, Dict, Tuple
 HOME = Path.home()
 RT_DIR = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
 CFG_DIR = HOME / ".config" / "awnix"
-AITHERDIVE_CFG_PATH = CFG_DIR / "aitherdive.json"
+AWDIVE_CFG_PATH = CFG_DIR / "awdive.json"
 DESKTOP_CFG_PATH = CFG_DIR / "desktop.json"
 DARKGLASS_LIVE_PATH = CFG_DIR / "theme" / "darkglass-live.json"
-STATE_DIR = HOME / ".local" / "state" / "awnix" / "aitherdive"
-SOCK_PATH = RT_DIR / "awnix-aitherdive.sock"
-PID_PATH = RT_DIR / "awnix-aitherdive.pid"
-HTTP_PORT = int(os.environ.get("AWNIX_AITHERDIVE_PORT", "9452"))
+STATE_DIR = HOME / ".local" / "state" / "awnix" / "awdive"
+SOCK_PATH = RT_DIR / "awdive.sock"
+PID_PATH = RT_DIR / "awdive.pid"
+HTTP_PORT = int(
+    os.environ.get("AWDIVE_PORT")
+    or os.environ.get("AWNIX_AWDIVE_PORT")
+    or os.environ.get("AWNIX_AITHERDIVE_PORT")
+    or "9452"
+)
 HTTP_HOST = "127.0.0.1"
 
 DEFAULT_CONFIG: Dict[str, Any] = {
@@ -62,11 +67,16 @@ def hex_to_rgb01(hex_color: str, fallback: Tuple[float, float, float] = (0.063, 
         return fallback
 
 
-def load_config(path: Path = AITHERDIVE_CFG_PATH) -> Dict[str, Any]:
+def load_config(path: Path = AWDIVE_CFG_PATH) -> Dict[str, Any]:
     cfg = copy.deepcopy(DEFAULT_CONFIG)
     try:
-        if path.is_file():
-            raw = json.loads(path.read_text(encoding="utf-8", errors="ignore"))
+        read_path = path
+        if not read_path.is_file() and path == AWDIVE_CFG_PATH:
+            legacy = CFG_DIR / "aitherdive.json"
+            if legacy.is_file():
+                read_path = legacy
+        if read_path.is_file():
+            raw = json.loads(read_path.read_text(encoding="utf-8", errors="ignore"))
             if isinstance(raw, dict):
                 for k, v in raw.items():
                     if k in cfg or k == "schema":
@@ -76,7 +86,7 @@ def load_config(path: Path = AITHERDIVE_CFG_PATH) -> Dict[str, Any]:
     return cfg
 
 
-def save_config(cfg: Dict[str, Any], path: Path = AITHERDIVE_CFG_PATH) -> Dict[str, Any]:
+def save_config(cfg: Dict[str, Any], path: Path = AWDIVE_CFG_PATH) -> Dict[str, Any]:
     merged = copy.deepcopy(DEFAULT_CONFIG)
     merged.update(cfg)
     path.parent.mkdir(parents=True, exist_ok=True)

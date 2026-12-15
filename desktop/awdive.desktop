@@ -1,11 +1,11 @@
 [Desktop Entry]
 Type=Application
-Name=AitherDive
+Name=awdive
 GenericName=Real-Time Voice & Vision Desktop Agent
 Comment=Real-time multimodal desktop agent with on-screen annotations, live voice steering, and instant mouse takeover (awnix / AitherOS / UprizeOS)
-Exec=/home/wzns/.local/bin/awnix-aitherdive toggle
+Exec=awdive toggle
 Icon=preferences-desktop-accessibility
 Terminal=false
 Categories=Utility;System;Accessibility;
-Keywords=aitherdive;skydive;agent;computer-use;vision;voice;overlay;aitheros;uprizeos;awnix;
+Keywords=awdive;aitherdive;skydive;agent;computer-use;vision;voice;overlay;aitheros;uprizeos;awnix;
 StartupNotify=false

@@ -4,7 +4,7 @@ Speaks the Wayland wire protocol directly over $XDG_RUNTIME_DIR/$WAYLAND_DISPLAY
   - zwlr_virtual_pointer_manager_v1 (motion, smooth glide, left/right/middle/double click, drag, scroll)
   - zwp_virtual_keyboard_manager_v1 (XKB keymap via memfd + SCM_RIGHTS, real key presses & combos)
   - Clipboard-preserving Unicode typing fallback via wl-copy/wl-paste + Hyprland sendshortcut
-  - Physical-mouse takeover detector (instantly pauses AitherDive if human moves the mouse!)
+  - Physical-mouse takeover detector (instantly pauses awdive if human moves the mouse!)
 
 Zero root, zero uinput, zero ydotool/wtype required.
 """
@@ -109,6 +109,35 @@ def hyprctl(*args: str, timeout: float = 1.2) -> str:
         return (r.stdout or "").strip()
     except Exception:
         return ""
+
+
+AWDIVE_SUBMAP = "awdive_active"
+
+
+def set_hyprland_submap(name: Optional[str] = None) -> bool:
+    """Switch Hyprland keybind submap ('awdive_active' or 'reset'). Fail-soft."""
+    target = (name or "reset").strip() or "reset"
+    out = hyprctl("dispatch", "submap", target)
+    return out.lower() == "ok"
+
+
+def enter_takeover_submap() -> bool:
+    """Enter the global awdive active-drive submap for Esc×2 abort."""
+    return set_hyprland_submap(AWDIVE_SUBMAP)
+
+
+def reset_takeover_submap() -> bool:
+    """Fail-safe reset of the Hyprland submap back to default."""
+    return set_hyprland_submap("reset")
+
+
+def get_active_window_info() -> Dict[str, Any]:
+    """Return active Hyprland window metadata dict ({class, title, ...}) or {}."""
+    try:
+        raw = json.loads(hyprctl("activewindow", "-j") or "{}")
+        return raw if isinstance(raw, dict) else {}
+    except Exception:
+        return {}
 
 
 def get_cursor_pos() -> Optional[Tuple[int, int]]:
@@ -391,7 +420,7 @@ class WaylandVirtualInput:
         kbytes = _generate_xkb_keymap_bytes()
         if not kbytes:
             return
-        fd = os.memfd_create("awnix-aitherdive-keymap", 0)
+        fd = os.memfd_create("awdive-keymap", 0)
         try:
             os.write(fd, kbytes)
             os.lseek(fd, 0, os.SEEK_SET)

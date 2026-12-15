@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""awnix-aitherdive — Sovereign OpenAI AitherDive Clone for awnix / AitherOS / UprizeOS.
+"""awdive — Sovereign real-time voice & vision desktop agent for awnix / AitherOS / UprizeOS.
 
 Real-time voice + live-video multimodal computer-use agent with:
   - Continuous screen stream + fast micro-batched vision-action loop
@@ -10,17 +10,20 @@ Real-time voice + live-video multimodal computer-use agent with:
   - High-impact safety confirmation guardrails
 
 CLI:
-  awnix-aitherdive daemon                       # run pre-warmed HUD/Overlay/IPC daemon (:9452)
-  awnix-aitherdive toggle                       # instant toggle HUD (or stop active run) [Ctrl+Space]
-  awnix-aitherdive run "<goal>"                 # execute a live desktop task immediately
-  awnix-aitherdive guide ["<question>"]         # Guide/Tutor mode: draw on-screen annotations only
-  awnix-aitherdive voice                        # open HUD and start listening via local Whisper STT
-  awnix-aitherdive annotate '<json-shapes>'     # draw live on-screen overlay shapes
-  awnix-aitherdive clear                        # clear on-screen annotations
-  awnix-aitherdive stop                         # stop any running task
-  awnix-aitherdive status                       # print live daemon & vision backend status
-  awnix-aitherdive settings [key=val ...]       # read or persist ~/.config/awnix/aitherdive.json
-  awnix-aitherdive --self-test                  # run live Wayland input, capture, vision & theme checks
+  awdive daemon                       # run pre-warmed HUD/Overlay/IPC daemon (:9452)
+  awdive toggle                       # instant toggle HUD (or stop active run) [Ctrl+Space]
+  awdive run "<goal>"                 # execute a live desktop task immediately
+  awdive guide ["<question>"]         # Guide/Tutor mode: draw on-screen annotations only
+  awdive voice                        # open HUD and start listening via local Whisper STT
+  awdive annotate '<json-shapes>'     # draw live on-screen overlay shapes
+  awdive clear                        # clear on-screen annotations
+  awdive stop                         # stop any running task
+  awdive esc-tap                      # global Esc×2 abort handler (Hyprland submap)
+  awdive privacy [on|off|toggle]      # get or toggle Privacy Shield masking
+  awdive scope [window|active|clear]  # get or set window-scoped capture
+  awdive status                       # print live daemon & vision backend status
+  awdive settings [key=val ...]       # read or persist ~/.config/awnix/awdive.json
+  awdive --self-test                  # run live Wayland input, capture, vision & theme checks
 """
 from __future__ import annotations
 
@@ -38,17 +41,21 @@ LIB_DIR = Path.home() / ".local" / "lib"
 if str(LIB_DIR) not in sys.path:
     sys.path.insert(0, str(LIB_DIR))
 
-from awnix_aitherdive import __version__
-from awnix_aitherdive.agent_engine import is_high_risk_action, probe_vision_backend
-from awnix_aitherdive.config import (
+from awdive import __version__
+from awdive.agent_engine import is_high_risk_action, probe_vision_backend
+from awdive.config import (
     HTTP_PORT,
     SOCK_PATH,
     load_config,
     load_os_theme,
     save_config,
 )
-from awnix_aitherdive.screen_stream import LiveScreenStream
-from awnix_aitherdive.wayland_input import WaylandVirtualInput, get_cursor_pos
+from awdive.screen_stream import LiveScreenStream
+from awdive.wayland_input import (
+    WaylandVirtualInput,
+    get_cursor_pos,
+    reset_takeover_submap,
+)
 
 
 def _send_ipc(payload: Dict[str, Any], timeout: float = 2.0) -> Dict[str, Any]:
@@ -69,7 +76,7 @@ def _ensure_daemon_or_send(payload: Dict[str, Any]) -> Dict[str, Any]:
     except (FileNotFoundError, ConnectionRefusedError):
         # Auto-start via user systemd if available, else direct background spawn
         r = subprocess.run(
-            ["systemctl", "--user", "start", "awnix-aitherdive.service"],
+            ["systemctl", "--user", "start", "awdive.service"],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             check=False,
@@ -87,7 +94,7 @@ def _ensure_daemon_or_send(payload: Dict[str, Any]) -> Dict[str, Any]:
                 return _send_ipc(payload)
             except OSError:
                 continue
-        return {"ok": False, "error": "awnix-aitherdive daemon failed to start"}
+        return {"ok": False, "error": "awdive daemon failed to start"}
 
 
 def _parse_kv(items: List[str]) -> Dict[str, Any]:
@@ -196,7 +203,7 @@ def main(argv: List[str]) -> int:
     if "--self-test" in argv:
         return run_self_test()
 
-    p = argparse.ArgumentParser(prog="awnix-aitherdive", description="Sovereign AitherDive agent for awnix/AitherOS/UprizeOS")
+    p = argparse.ArgumentParser(prog="awdive", description="Sovereign awdive agent for awnix/AitherOS/UprizeOS")
     sub = p.add_subparsers(dest="cmd")
     sub.add_parser("daemon")
     sub.add_parser("toggle")
@@ -205,8 +212,15 @@ def main(argv: List[str]) -> int:
     sub.add_parser("voice")
     sub.add_parser("stop")
     sub.add_parser("clear")
+    sub.add_parser("esc-tap")
     sub.add_parser("status")
     sub.add_parser("health")
+
+    pp = sub.add_parser("privacy")
+    pp.add_argument("state", nargs="?", default=None)
+
+    psc = sub.add_parser("scope")
+    psc.add_argument("target", nargs="*")
 
     pr = sub.add_parser("run")
     pr.add_argument("goal", nargs="+")
@@ -224,8 +238,8 @@ def main(argv: List[str]) -> int:
     cmd = args.cmd or "toggle"
 
     if cmd == "daemon":
-        from awnix_aitherdive.daemon import AitherDiveDaemon
-        return AitherDiveDaemon().run()
+        from awdive.daemon import AwdiveDaemon
+        return AwdiveDaemon().run()
 
     if cmd == "settings":
         updates = _parse_kv(args.kv)
@@ -249,6 +263,40 @@ def main(argv: List[str]) -> int:
         if isinstance(shapes, dict):
             shapes = [shapes]
         res = _ensure_daemon_or_send({"action": "annotate", "shapes": shapes})
+    elif cmd == "esc-tap":
+        try:
+            res = _send_ipc({"action": "esc-tap"}, timeout=1.0)
+        except OSError:
+            reset_takeover_submap()
+            res = {"ok": True, "action": "esc-tap", "submap_reset": True, "daemon_running": False}
+    elif cmd == "privacy":
+        state = (args.state or "").strip().lower()
+        payload: Dict[str, Any] = {"action": "privacy"}
+        if state in ("on", "true", "1", "yes", "enable", "enabled"):
+            payload["enabled"] = True
+        elif state in ("off", "false", "0", "no", "disable", "disabled"):
+            payload["enabled"] = False
+        elif state == "toggle":
+            payload["toggle"] = True
+        elif state and state != "status":
+            print(json.dumps({"ok": False, "error": f"invalid privacy state: {args.state}"}, indent=2))
+            return 1
+        res = _ensure_daemon_or_send(payload)
+    elif cmd == "scope":
+        raw_target = " ".join(args.target or []).strip()
+        payload = {"action": "scope"}
+        low = raw_target.lower()
+        if not raw_target or low == "status":
+            pass
+        elif low in ("clear", "off", "none", "all", "reset"):
+            payload["window"] = ""
+        elif low == "active":
+            payload["active"] = True
+        elif low == "toggle":
+            payload["toggle"] = True
+        else:
+            payload["window"] = raw_target
+        res = _ensure_daemon_or_send(payload)
     elif cmd in ("status", "health"):
         try:
             res = _send_ipc({"action": cmd})

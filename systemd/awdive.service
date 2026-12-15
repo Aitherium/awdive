@@ -1,11 +1,11 @@
 [Unit]
-Description=AitherOS / UprizeOS / awnix Pre-Warmed AitherDive Real-Time Voice & Vision Desktop Agent (:9452)
+Description=AitherOS / UprizeOS / awnix Pre-Warmed awdive Real-Time Voice & Vision Desktop Agent (:9452)
 After=graphical-session.target awnix-stt.service
 
 [Service]
 Type=simple
 KillMode=process
-ExecStart=%h/.local/bin/awnix-aitherdive daemon
+ExecStart=%h/.local/bin/awdive daemon
 Restart=always
 RestartSec=2
 Environment=PYTHONUNBUFFERED=1
