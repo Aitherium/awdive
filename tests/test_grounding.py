@@ -641,5 +641,101 @@ class TestGuideTakeoverAndWorkerIsolation(unittest.TestCase):
             self.assertNotIn("STALE_OVERWRITE", " ".join(st_final["history"]))
 
 
+class TestPostActionVerifyAndContextFusion(unittest.TestCase):
+    def test_drive_mode_defers_done_bundled_with_mutating_actions_until_verified(self) -> None:
+        eng = _make_engine({"mode": "drive", "speed_tier": "fastest", "voice_feedback": False, "max_steps": 4})
+        fr = _make_frame(640, 384)
+        calls = {"n": 0}
+        clip_values = ["old clip", "old clip", "First paragraph copied!"]
+
+        def _fake_clip(*_a, **_kw) -> str:
+            return clip_values.pop(0) if len(clip_values) > 1 else clip_values[0]
+
+        def _fake_vlm(frame, goal, steer, **_kw):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                # Model tries to blindly declare done right after click+Ctrl+c
+                return {
+                    "thought": "selecting paragraph",
+                    "actions": [
+                        {"type": "click", "x": 400, "y": 250, "clicks": 3, "label": "paragraph"},
+                        {"type": "key", "keys": "Ctrl+c"},
+                        {"type": "done", "summary": "Blind done"},
+                    ],
+                }
+            return {
+                "thought": "verified clipboard updated",
+                "actions": [{"type": "done", "summary": "Verified copied paragraph"}],
+            }
+
+        with mock.patch.object(agent_engine, "_read_clipboard_text", side_effect=_fake_clip), \
+             mock.patch.object(eng.input, "connect"), \
+             mock.patch.object(eng.input, "reset_takeover"), \
+             mock.patch.object(eng.input, "check_physical_takeover", return_value=False), \
+             mock.patch.object(eng.input, "click", return_value=True) as m_click, \
+             mock.patch.object(eng.input, "press_key_combo", return_value=True), \
+             mock.patch.object(eng.stream, "start"), \
+             mock.patch.object(eng.stream, "stop"), \
+             mock.patch.object(eng.stream, "get_latest", return_value=fr), \
+             mock.patch.object(eng, "_call_vision_model", side_effect=_fake_vlm):
+            eng.start_task("select the first paragraph and copy it", mode="drive")
+            assert eng._worker is not None
+            eng._worker.join(timeout=3.0)
+
+        self.assertEqual(calls["n"], 2, "must not finish on turn 1 when done is bundled with mutating click/key")
+        m_click.assert_called_once()
+        self.assertEqual(m_click.call_args.kwargs.get("clicks"), 3)
+        st = eng.get_status()
+        self.assertEqual(st["phase"], "done")
+        self.assertEqual(st["status_text"], "Verified copied paragraph")
+        self.assertTrue(any("deferred done" in h for h in st["history"]))
+
+    def test_vlm_payload_disables_thinking_and_fuses_omnivision_and_clipboard(self) -> None:
+        eng = _make_engine({
+            "vision_url": "http://127.0.0.1:10000/v1/chat/completions",
+            "vision_model": "aither-vision",
+            "speed_tier": "fastest",
+        })
+        eng._omnivision_reader = lambda: ["User reading article in browser"]
+        fr = _make_frame(640, 384)
+        captured_payloads = []
+
+        def _fake_urlopen(req, timeout=None, context=None):
+            captured_payloads.append((json.loads(req.data.decode("utf-8")), timeout))
+            return _FakeHTTPResponse({"choices": [{"message": {"content": '{"thought":"ok","actions":[{"type":"done","summary":"ok"}]}'}}]})
+
+        with mock.patch.object(agent_engine, "_read_clipboard_text", return_value="Copied text sample"), \
+             mock.patch.object(agent_engine, "_extract_ocr_boxes", return_value=['"First line"@(300,200 [100..500,190..210])']), \
+             mock.patch.object(agent_engine.urllib.request, "urlopen", side_effect=_fake_urlopen):
+            plan = eng._call_vision_model(fr, "select the first paragraph and copy it", [])
+
+        self.assertEqual(plan["actions"][0]["type"], "done")
+        self.assertEqual(len(captured_payloads), 1)
+        payload, timeout_used = captured_payloads[0]
+        self.assertEqual(payload.get("chat_template_kwargs"), {"enable_thinking": False})
+        self.assertGreaterEqual(timeout_used, 8.0)
+        user_text = payload["messages"][-1]["content"][0]["text"]
+        self.assertIn("OmniVision: User reading article in browser", user_text)
+        self.assertIn('Clipboard: "Copied text sample"', user_text)
+        self.assertIn("First line", user_text)
+
+    def test_line_parser_supports_triple_click_verb(self) -> None:
+        act, err = agent_engine.parse_action_line("triple 420 260")
+        self.assertIsNone(err)
+        self.assertEqual(act["type"], "click")
+        self.assertEqual(act["clicks"], 3)
+        self.assertEqual((act["x"], act["y"]), (420, 260))
+
+    def test_parse_plan_content_wraps_bare_single_action_json(self) -> None:
+        eng = _make_engine({"mode": "guide"})
+        fr = _make_frame(640, 384)
+        bare = '{"type":"annotate","shapes":[{"kind":"box","x":400,"y":250,"w":300,"h":80,"label":"first paragraph"}]}'
+        plan = eng._parse_plan_content(bare, frame=fr)
+        self.assertIsNotNone(plan)
+        assert plan is not None
+        self.assertEqual(len(plan["actions"]), 1)
+        self.assertEqual(plan["actions"][0]["type"], "annotate")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -107,6 +107,38 @@ VISION_CANDIDATES: List[Tuple[str, str]] = [
     ("http://127.0.0.1:8080/v1/chat/completions", "default"),
 ]
 
+_MUTATING_ACTION_TYPES = frozenset({
+    "click",
+    "drag",
+    "type",
+    "key",
+    "scroll",
+    "open_app",
+    "workspace",
+    "el_press",
+    "el_type",
+})
+
+_CLIPBOARD_GOAL_RE = re.compile(r"\b(copy|copied|paste|clipboard|select|highlight|paragraph|text|cut)\b", re.I)
+
+
+def _read_clipboard_text(max_chars: int = 180) -> str:
+    """Read current Wayland text/plain clipboard safely (never hangs on binary/image clipboard)."""
+    try:
+        r = subprocess.run(
+            ["wl-paste", "--no-newline", "--type", "text/plain"],
+            capture_output=True,
+            timeout=0.35,
+            env=hypr_env(),
+        )
+        if r.returncode != 0 or not r.stdout:
+            return ""
+        txt = r.stdout.decode("utf-8", errors="ignore").strip()
+        txt = re.sub(r"\s+", " ", txt)
+        return txt[:max_chars]
+    except Exception:
+        return ""
+
 AITHERBITS_GROUNDER_MODELS: Tuple[str, ...] = (
     "aitherbits-4b",
     "aither-bits-4b",
@@ -441,6 +473,8 @@ def build_planner_context(
     speed_tier: str = "fastest",
     ocr_items: Optional[Sequence[str]] = None,
     dom_elements: Optional[Sequence[Dict[str, Any]]] = None,
+    clipboard_note: Optional[str] = None,
+    omnivision_notes: Optional[Sequence[str]] = None,
 ) -> List[str]:
     """Build compact token-efficient planner context fusing window state, dirty tiles, AT-SPI, DOM, and OCR."""
     fastest = str(speed_tier or "fastest").strip().lower() == "fastest"
@@ -511,6 +545,14 @@ def build_planner_context(
 
     if ocr_items:
         lines.append('OCR text (0..1000 "label"@(cx,cy)): ' + ", ".join(ocr_items))
+
+    if omnivision_notes:
+        ov_clean = [str(x).strip()[:120] for x in omnivision_notes if str(x).strip()][:2]
+        if ov_clean:
+            lines.append("OmniVision: " + " | ".join(ov_clean))
+
+    if clipboard_note:
+        lines.append(f"Clipboard: {str(clipboard_note)[:220]}")
 
     if history:
         h_cap = 4 if fastest else 5
@@ -608,7 +650,11 @@ def _extract_ocr_boxes(frame: ScreenFrame, max_items: int = 60) -> List[str]:
             y1 = max(p[1] + p[3] for p in parts)
             cx = int(round(((x0 + x1) / 2.0) * 1000.0 / w))
             cy = int(round(((y0 + y1) / 2.0) * 1000.0 / h))
-            items.append(f'"{label}"@({cx},{cy})')
+            nx0 = int(round(x0 * 1000.0 / w))
+            ny0 = int(round(y0 * 1000.0 / h))
+            nx1 = int(round(x1 * 1000.0 / w))
+            ny1 = int(round(y1 * 1000.0 / h))
+            items.append(f'"{label}"@({cx},{cy} [{nx0}..{nx1},{ny0}..{ny1}])')
             if len(items) >= max_items:
                 break
         return items
@@ -987,6 +1033,8 @@ _LINE_VERB_ALIASES: Dict[str, str] = {
     "doubleclick": "double",
     "double_click": "double",
     "dblclick": "double",
+    "tripleclick": "triple",
+    "triple_click": "triple",
     "rightclick": "click",
     "right_click": "click",
     "mouse_move": "move",
@@ -1001,6 +1049,7 @@ _LINE_VERB_ALIASES: Dict[str, str] = {
 _LINE_VERBS = frozenset({
     "click",
     "double",
+    "triple",
     "press",
     "type",
     "focus",
@@ -1334,6 +1383,15 @@ def parse_action_line(
         cx, cy = _scale_xy(xy[0], xy[1])
         return ({"type": "click", "x": cx, "y": cy, "button": "left", "clicks": 2, "_raw": s}, None)
 
+    if verb == "triple":
+        xy = _line_parse_nums(tokens, 2)
+        if xy is None:
+            return (None, "triple needs X Y") if (tokens and re.match(_LINE_NUM_PAT, tokens[0])) else (None, None)
+        if not _in_bounds(xy[0], xy[1]):
+            return (None, f"triple {xy[0]},{xy[1]} outside bounds")
+        cx, cy = _scale_xy(xy[0], xy[1])
+        return ({"type": "click", "x": cx, "y": cy, "button": "left", "clicks": 3, "_raw": s}, None)
+
     if verb == "move":
         xy = _line_parse_nums(tokens, 2)
         if xy is None:
@@ -1547,6 +1605,7 @@ class AwdiveEngine:
         on_cursor: Optional[Callable[[int, int, bool], None]] = None,
         on_confirm: Optional[Callable[[Optional[Dict[str, Any]]], None]] = None,
         on_speak: Optional[Callable[[str], None]] = None,
+        omnivision_reader: Optional[Callable[[], Sequence[str]]] = None,
     ) -> None:
         self.cfg = cfg or load_config()
         self.on_state = on_state
@@ -1555,10 +1614,11 @@ class AwdiveEngine:
         self.on_cursor = on_cursor
         self.on_confirm = on_confirm
         self.on_speak = on_speak
+        self._omnivision_reader = omnivision_reader
 
         self.input = WaylandVirtualInput()
         self.input.set_cursor_callback(self._handle_cursor_step)
-        max_dim = tier_target_dims(str(self.cfg.get("speed_tier") or "fastest"))[0]
+        max_dim = max(1280, tier_target_dims(str(self.cfg.get("speed_tier") or "fastest"))[0])
         self.stream = LiveScreenStream(fps=float(self.cfg.get("stream_fps") or 3.5), max_dim=max_dim)
 
         self._lock = threading.RLock()
@@ -1597,6 +1657,8 @@ class AwdiveEngine:
         self._last_call_marks: Dict[str, Optional[float]] = {}
         self._action_index: int = 0
         self._last_action_timing: Optional[telemetry.ActionTiming] = None
+        self._pre_task_clipboard: str = ""
+        self._last_copy_ran: bool = False
 
     def get_last_telemetry(self) -> Dict[str, Any]:
         """Return Six Clocks telemetry records and formatted replay table for the current or latest run."""
@@ -1766,7 +1828,7 @@ class AwdiveEngine:
             prev_vmod = str(self.cfg.get("vision_model") or "")
             self.cfg.update(updates)
             self._mode = str(self.cfg.get("mode") or "drive")
-            max_dim = tier_target_dims(str(self.cfg.get("speed_tier") or "fastest"))[0]
+            max_dim = max(1280, tier_target_dims(str(self.cfg.get("speed_tier") or "fastest"))[0])
             self.stream.configure(fps=float(self.cfg.get("stream_fps") or 3.5), max_dim=max_dim)
             self._vision_url, self._vision_model = probe_vision_backend(self.cfg)
             self._grounder_url, self._grounder_model = self._resolve_grounder()
@@ -1939,6 +2001,8 @@ class AwdiveEngine:
             self._unchanged_skips = 0
             self._action_index = 0
             self._last_action_timing = None
+            self._pre_task_clipboard = ""
+            self._last_copy_ran = False
             self._telemetry.start_run(goal=clean, mode=self._mode, run_id=run_id)
             self._phase = "seeing"
             self._status_text = f"Seeing screen for: {clean[:58]}"
@@ -2007,33 +2071,22 @@ class AwdiveEngine:
         fastest = str(self.cfg.get("speed_tier") or "fastest").strip().lower() == "fastest"
         if fastest:
             if mode == "guide":
-                mode_line = (
-                    'MODE=GUIDE: NEVER emit click/drag/type/key/scroll/open_app; ONLY emit {"type":"annotate",...} + {"type":"done","summary":"..."}.'
-                )
+                mode_line = 'MODE=GUIDE: ONLY {"type":"annotate",...} + {"type":"done","summary":"..."}.'
             elif mode == "background":
-                mode_line = (
-                    'MODE=BACKGROUND (POINTER-FREE): NEVER emit raw click/move/drag/scroll/type/key; '
-                    'ONLY emit AT-SPI element actions {"type":"el_press","el":N}, {"type":"el_type","el":N,"text":"..."}, '
-                    '{"type":"el_focus","el":N}, {"type":"annotate",...}, {"type":"wait",...}, or {"type":"done","summary":"..."}.'
-                )
+                mode_line = 'MODE=BACKGROUND: ONLY el_press/el_type/el_focus (#N), annotate, wait, done.'
             else:
-                mode_line = (
-                    "MODE=DRIVE: Batch 2-4 deterministic actions (e.g. annotate->click->type->key). Always annotate click targets."
-                )
+                mode_line = "MODE=DRIVE: Select paragraph with clicks:3 or drag (NEVER single-click+Ctrl+c). Never batch done with click/drag/key; verify next frame/Clipboard first."
             return (
-                "awdive real-time Wayland/Hyprland computer-use agent. Coords are 0..1000 (0,0 top-left; 1000,1000 bottom-right).\n"
+                "awdive Wayland agent. Coords 0..1000 (0,0 top-left). "
                 f"{mode_line}\n"
-                'AT-SPI widgets & browser DOM elements are `[role] "name"@(x,y,w,h)` (with optional `#N` ID) in 0..1000; prefer deterministic center `(x+w/2,y+h/2)` alongside pixels/OCR.\n'
-                'Reply ONLY with one JSON object (no markdown): {"thought":"1-line","speak":"<=12 words or empty","actions":[...]}\n'
-                'Each action object MUST include "type": '
-                '{"type":"annotate","shapes":[{"kind":"circle|box|arrow|text","x":0,"y":0,"w":0,"h":0,"x2":0,"y2":0,"r":26,"label":"","color":"#10b981"}]} | '
+                'AT-SPI/DOM/OCR give `(x,y,w,h)` or `(cx,cy [x0..x1,y0..y1])`.\n'
+                'Reply ONLY JSON: {"thought":"","speak":"","actions":[...]}\n'
+                'Actions: {"type":"annotate","shapes":[{"kind":"circle|box|arrow","x":0,"y":0,"w":0,"h":0,"r":26,"label":""}]} | '
                 '{"type":"click","x":0,"y":0,"button":"left","clicks":1,"label":"","high_risk":false} | '
-                '{"type":"el_press","el":1} | {"type":"el_type","el":1,"text":""} | {"type":"el_focus","el":1} | '
-                '{"type":"move","x":0,"y":0} | {"type":"drag","x1":0,"y1":0,"x2":0,"y2":0} | '
-                '{"type":"scroll","x":0,"y":0,"dy":3} | {"type":"type","text":"","submit":false} | '
-                '{"type":"key","keys":"Return|Escape|Ctrl+l"} | {"type":"open_app","command":""} | '
-                '{"type":"workspace","num":1} | {"type":"wait","ms":400} | {"type":"done","summary":""}\n'
-                'Rules: high_risk=true for delete/send/pay/destructive; ignore top-center awdive HUD pill; end with {"type":"done","summary":"..."}.'
+                '{"type":"drag","x1":0,"y1":0,"x2":0,"y2":0} | {"type":"scroll","x":0,"y":0,"dy":3} | '
+                '{"type":"type","text":"","submit":false} | {"type":"key","keys":"Ctrl+c|Return|Ctrl+l"} | '
+                '{"type":"el_press","el":1} | {"type":"el_type","el":1,"text":""} | {"type":"done","summary":""}\n'
+                'Ignore top-center awdive HUD; high_risk=true for delete/send/pay.'
             )
 
         if mode == "guide":
@@ -2050,10 +2103,12 @@ class AwdiveEngine:
             )
         else:
             guide_clause = (
-                "MODE = DRIVE (LIVE COMPUTER USE): Execute the user's goal directly and rapidly using actions. "
-                "You may batch 2-4 deterministic sequential actions in one turn (for example: annotate -> click -> type -> key Return) "
-                "for awdive-level speed. Always include a helpful brief 'annotate' circle/box on the element you are about to click "
-                "so the user can follow along visually."
+                "MODE = DRIVE (LIVE COMPUTER USE): Execute the user's goal directly and accurately using actions. "
+                "You may batch 2-3 deterministic sequential actions in one turn (for example: annotate -> triple-click -> Ctrl+c, or annotate -> click -> type -> Return). "
+                "Always include a helpful brief 'annotate' circle/box on the element you are about to click or select "
+                "so the user can follow along visually. "
+                "To select a paragraph or text block, ALWAYS use triple-click (`clicks: 3` on a word inside the paragraph) OR `drag` from the start of the first line (`x0,y0`) to the end of the last line (`x1,y1`) — NEVER use a single click (`clicks: 1`) followed by `Ctrl+c`. "
+                "NEVER emit `done` in the same turn as `click`, `drag`, `type`, or `key` — always wait for the next screenshot (and Clipboard readout for copy tasks) to verify the action actually succeeded before emitting `done`."
             )
         return (
             "You are awdive, the real-time multimodal computer-use agent built into awnix / AitherOS / UprizeOS (Hyprland Wayland Linux).\n"
@@ -2572,6 +2627,10 @@ class AwdiveEngine:
         """Parse model completion text as JSON first, falling back to LineActionParser commands."""
         obj = _extract_json_obj(content)
         if obj is not None:
+            if not isinstance(obj.get("actions"), list):
+                norm = _normalize_action(obj)
+                if str(norm.get("type") or "").strip().lower() in KNOWN_ACTION_TYPES:
+                    return {"thought": str(obj.get("thought") or ""), "actions": [norm]}
             return obj
         parser = LineActionParser(elements=getattr(frame, "atspi_elements", None))
         acts = parser.feed(content) + parser.flush()
@@ -2612,6 +2671,37 @@ class AwdiveEngine:
         turn_num = self._step if turn is None else int(turn)
         sys_prompt = self._get_session_system_prompt()
         dom_elements = self._collect_frame_dom_elements(frame)
+        atspi_els = getattr(frame, "atspi_elements", None) or []
+        vlm_ocr_items: Optional[List[str]] = None
+        if (
+            self.cfg.get("attach_vlm_ocr", True)
+            and getattr(frame, "jpeg_bytes", b"")
+            and (len(atspi_els) + len(dom_elements)) < 12
+        ):
+            vlm_ocr_items = _extract_ocr_boxes(frame, max_items=10 if speed_tier == "fastest" else 24)
+        ov_notes: Optional[List[str]] = None
+        if callable(self._omnivision_reader):
+            try:
+                ov_raw = self._omnivision_reader()
+                if ov_raw:
+                    ov_notes = [str(x) for x in ov_raw][:2]
+            except Exception:
+                ov_notes = None
+        clip_note: Optional[str] = None
+        if self._last_copy_ran or _CLIPBOARD_GOAL_RE.search(user_goal or ""):
+            cur_clip = _read_clipboard_text()
+            if self._last_copy_ran:
+                if cur_clip and cur_clip != self._pre_task_clipboard:
+                    clip_note = f'"{cur_clip[:140]}" ({len(cur_clip)} chars) [UPDATED after copy]'
+                else:
+                    clip_note = (
+                        f'"{cur_clip[:80]}" [UNCHANGED after copy — text was NOT selected! Retry with triple-click (clicks:3) or drag x1,y1->x2,y2, then Ctrl+c]'
+                        if cur_clip
+                        else "[EMPTY/UNCHANGED after copy — text was NOT selected! Retry with triple-click (clicks:3) or drag x1,y1->x2,y2, then Ctrl+c]"
+                    )
+            elif cur_clip:
+                clip_note = f'"{cur_clip[:100]}" ({len(cur_clip)} chars)'
+
         ctx_lines = build_planner_context(
             frame,
             user_goal,
@@ -2620,7 +2710,10 @@ class AwdiveEngine:
             history=self._history,
             steer_notes=steer_notes,
             speed_tier=speed_tier,
+            ocr_items=vlm_ocr_items,
             dom_elements=dom_elements,
+            clipboard_note=clip_note,
+            omnivision_notes=ov_notes,
         )
         user_text = "\n".join(ctx_lines)
         img_b64, _, _ = _prepare_vlm_image_b64(frame, speed_tier=speed_tier)
@@ -2664,7 +2757,8 @@ class AwdiveEngine:
                     payload: Dict[str, Any] = {
                         "model": model,
                         "temperature": 0.1,
-                        "max_tokens": 320 if speed_tier == "fastest" else 560,
+                        "max_tokens": 180 if speed_tier == "fastest" else 420,
+                        "chat_template_kwargs": {"enable_thinking": False},
                         "messages": self._build_session_messages(sys_prompt, user_content),
                     }
                     if use_prefix_cache:
@@ -2680,7 +2774,7 @@ class AwdiveEngine:
                         method="POST",
                     )
                     ctx = _ssl_noverify() if url.startswith("https://") else None
-                    t_lim = 2.5 if _is_local_priority_lane(url, model) else 7.5
+                    t_lim = 14.0 if _is_local_priority_lane(url, model) else 16.0
                     try:
                         with urllib.request.urlopen(req, timeout=t_lim, context=ctx) as resp:
                             if want_stream:
@@ -2759,7 +2853,7 @@ class AwdiveEngine:
         if parsed is None:
             if _is_stale():
                 return {"thought": "", "actions": []}
-            ocr_items = _extract_ocr_boxes(frame, max_items=45)
+            ocr_items = vlm_ocr_items if vlm_ocr_items is not None else _extract_ocr_boxes(frame, max_items=45)
             ocr_ctx_lines = build_planner_context(
                 frame,
                 user_goal,
@@ -2770,11 +2864,14 @@ class AwdiveEngine:
                 speed_tier=speed_tier,
                 ocr_items=ocr_items,
                 dom_elements=dom_elements,
+                clipboard_note=clip_note,
+                omnivision_notes=ov_notes,
             )
             ocr_user_text = "\n".join(ocr_ctx_lines)
             text_payload: Dict[str, Any] = {
                 "temperature": 0.1,
                 "max_tokens": 300 if speed_tier == "fastest" else 420,
+                "chat_template_kwargs": {"enable_thinking": False},
                 "messages": self._build_session_messages(sys_prompt, ocr_user_text),
             }
             if use_prefix_cache:
@@ -3526,6 +3623,10 @@ class AwdiveEngine:
         if kind == "key":
             combo = str(act.get("keys") or act.get("key") or "")
             self.input.press_key_combo(combo)
+            norm_combo = combo.strip().lower().replace(" ", "")
+            if norm_combo in ("ctrl+c", "control+c", "ctrl+shift+c", "control+shift+c"):
+                self._last_copy_ran = True
+                time.sleep(0.08)
             return _finish(f"key({combo})", False)
 
         if kind == "open_app":
@@ -3728,6 +3829,8 @@ class AwdiveEngine:
             if self._mode != "background":
                 self.input.connect()
                 self.input.reset_takeover()
+            if _CLIPBOARD_GOAL_RE.search(self._goal or ""):
+                self._pre_task_clipboard = _read_clipboard_text()
             while self._is_run_current(run_id, stop_ev) and self._step < max_steps:
                 if self._mode == "drive" and self.input.check_physical_takeover(
                     int(self.cfg.get("takeover_threshold_px") or 22)
@@ -3865,6 +3968,17 @@ class AwdiveEngine:
                         self._status_text = (thought or f"Acting · {len(actions)} step(s)")[:82]
                     self._emit_state()
 
+                    # In drive mode, never accept a blind `done` bundled in the same turn as mutating UI actions;
+                    # verify on the next screenshot / clipboard check first!
+                    batch_has_mutating = False
+                    if self._mode == "drive" and self.cfg.get("verify_mutating_done", True):
+                        for raw_a in actions:
+                            if isinstance(raw_a, dict):
+                                ak = str(_normalize_action(raw_a).get("type") or "").strip().lower()
+                                if ak in _MUTATING_ACTION_TYPES:
+                                    batch_has_mutating = True
+                                    break
+
                     marks = dict(self._last_call_marks)
                     for idx, act in enumerate(actions):
                         if not self._is_run_current(run_id, stop_ev):
@@ -3874,6 +3988,12 @@ class AwdiveEngine:
                             if self._steering_queue:
                                 break
                         if not isinstance(act, dict):
+                            continue
+                        norm_kind = str(_normalize_action(act).get("type") or "").strip().lower()
+                        if batch_has_mutating and norm_kind == "done" and (self._step + 1) < max_steps:
+                            with self._lock:
+                                if run_id == self._run_id:
+                                    self._history.append("deferred done -> verifying result on next frame")
                             continue
                         act_timing = telemetry.ActionTiming(
                             turn=self._step,
@@ -3901,6 +4021,25 @@ class AwdiveEngine:
                             finished = True
                             break
                         stop_ev.wait(0.06)
+
+                    # In guide mode, finishing immediately once annotations are drawn prevents redundant extra VLM turns
+                    if (
+                        not finished
+                        and self._mode == "guide"
+                        and any(
+                            isinstance(a, dict)
+                            and str(_normalize_action(a).get("type") or "").strip().lower() == "annotate"
+                            for a in actions
+                        )
+                        and self._is_run_current(run_id, stop_ev)
+                    ):
+                        guide_summary = (thought or "Highlighted on screen")[:90]
+                        with self._lock:
+                            if not stop_ev.is_set() and run_id == self._run_id:
+                                self._phase = "done"
+                                self._status_text = guide_summary
+                        self._emit_state()
+                        finished = True
 
                 with self._lock:
                     if run_id != self._run_id:

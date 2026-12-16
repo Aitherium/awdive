@@ -208,6 +208,9 @@ class AwdiveDaemon:
             stt_url=str(self.cfg.get("stt_url")),
             tts_url=str(self.cfg.get("tts_url")),
         )
+        self.bridge = OmniVisionNeuronBridge()
+        self._last_bridge_sig: Optional[Tuple[str, bool, Any, str]] = None
+        self._last_instant_scroll: Optional[Tuple[float, float]] = None
         self.engine = AwdiveEngine(
             cfg=self.cfg,
             on_state=lambda st: GLib.idle_add(self._on_engine_state, st),
@@ -216,13 +219,11 @@ class AwdiveDaemon:
             on_cursor=lambda x, y, vis: GLib.idle_add(self._on_cursor, x, y, vis),
             on_confirm=lambda info: GLib.idle_add(self._on_confirm, info),
             on_speak=lambda txt: self.voice.speak(txt, enabled=bool(self.cfg.get("voice_feedback", True))),
+            omnivision_reader=self._read_omnivision_notes,
         )
         self._apply_stream_controls()
         self.sandbox = SandboxManager()
         self._sandbox_auto_owned = False
-        self.bridge = OmniVisionNeuronBridge()
-        self._last_bridge_sig: Optional[Tuple[str, bool, Any, str]] = None
-        self._last_instant_scroll: Optional[Tuple[float, float]] = None
         self.overlay: Optional[Any] = None
         self.hud: Optional[AwdiveHudWindow] = None
         self._http_server: Optional[ThreadingHTTPServer] = None
@@ -238,6 +239,28 @@ class AwdiveDaemon:
 
     def _maybe_bridge(self) -> Optional[OmniVisionNeuronBridge]:
         return getattr(self, "bridge", None)
+
+    def _read_omnivision_notes(self) -> List[str]:
+        bridge = self._maybe_bridge()
+        if bridge is None:
+            return []
+        try:
+            ctx = bridge.read_omnivision_context(limit=3)
+            obs = ctx.get("observations") if isinstance(ctx, dict) else None
+            if not isinstance(obs, list):
+                return []
+            out: List[str] = []
+            for item in obs:
+                if not isinstance(item, dict):
+                    continue
+                if str(item.get("source") or "").strip().lower() == "awdive":
+                    continue
+                txt = str(item.get("observation") or item.get("summary") or "").strip()
+                if txt:
+                    out.append(txt[:120])
+            return out[-2:]
+        except Exception:
+            return []
 
     def _emit_state_telemetry(self, st: Dict[str, Any]) -> None:
         bridge = self._maybe_bridge()

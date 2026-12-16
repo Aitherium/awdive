@@ -40,6 +40,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "stream_fps": 4.0,
     "vision_url": "",             # empty = auto-discover fastest live vision lane
     "vision_model": "",           # empty = auto-select (aither-vision / local mmproj)
+    "vision_endpoints": [],       # optional failover vision endpoints (e.g. AitherMesh peers)
     "privacy_mask": True,         # redact sensitive windows (password managers, banking, .env)
     "scope_window": "",           # empty = full monitor; class/title restricts capture scope
     "send_dirty_crops": True,     # attach 32-aligned high-res dirty crop on localized UI changes
