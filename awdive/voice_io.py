@@ -7,6 +7,7 @@ import json
 import math
 import os
 import re
+import select
 import shutil
 import subprocess
 import tempfile
@@ -402,11 +403,13 @@ class VoiceIO:
         self._rec_thread: Optional[threading.Thread] = None
         self._watch_thread: Optional[threading.Thread] = None
         self._stop_rec = threading.Event()
+        self._cancel_rec = threading.Event()
         self._stop_watch = threading.Event()
         self._listening = False
         self._watching = False
         self._speaking = False
         self._tts_gen = 0
+        self._listen_gen = 0
         self._lock = threading.Lock()
 
     @property
@@ -551,6 +554,54 @@ class VoiceIO:
             txt = raw
         return _polish_transcript(txt)
 
+    @staticmethod
+    def _read_pipe_chunk(
+        stream: Any,
+        size: int,
+        stop_event: threading.Event,
+        *,
+        timeout_s: float = 0.15,
+    ) -> Optional[bytes]:
+        """Read up to `size` bytes from `stream`, waking promptly when `stop_event` is set.
+
+        Returns:
+            bytes (>0) on data, b"" on EOF, or None when cancelled via `stop_event`.
+        """
+        if stop_event.is_set():
+            return None
+        fd: Optional[int] = None
+        fileno_fn = getattr(stream, "fileno", None)
+        if callable(fileno_fn):
+            try:
+                cand = fileno_fn()
+                if isinstance(cand, int) and cand >= 0:
+                    fd = cand
+            except Exception:
+                fd = None
+
+        if fd is None:
+            # Non-FD stream double (e.g. unit test _FakeStdout)
+            try:
+                data = stream.read(size)
+            except Exception:
+                return b""
+            return None if stop_event.is_set() else data
+
+        while not stop_event.is_set():
+            try:
+                ready, _, _ = select.select([fd], [], [], timeout_s)
+            except (OSError, ValueError):
+                return b""
+            if stop_event.is_set():
+                return None
+            if not ready:
+                continue
+            try:
+                return os.read(fd, size)
+            except OSError:
+                return b""
+        return None
+
     def start_listening(
         self,
         *,
@@ -570,7 +621,7 @@ class VoiceIO:
         stream_frame_bytes: int = STREAM_FRAME_BYTES,
     ) -> bool:
         if self._listening:
-            self.stop_listening()
+            self.stop_listening(cancel=True)
             return False
         if not shutil.which("pw-record"):
             on_done()
@@ -579,8 +630,12 @@ class VoiceIO:
         # Preserve legacy behavior (silence TTS on mic click) when barge-in callbacks are not wired.
         if on_barge_in is None and not continuous:
             self.stop_speaking()
-        self._stop_rec.clear()
-        self._listening = True
+        with self._lock:
+            self._stop_rec.clear()
+            self._cancel_rec.clear()
+            self._listen_gen += 1
+            my_gen = self._listen_gen
+            self._listening = True
 
         effective_partial_interval_s = (
             self.default_partial_interval_s
@@ -588,6 +643,9 @@ class VoiceIO:
             else max(0.1, float(partial_interval_s))
         )
         target_ws_url = str(stt_ws_url).strip() if stt_ws_url is not None else self.stt_ws_url
+
+        def _is_stale() -> bool:
+            return self._stop_rec.is_set() or self._cancel_rec.is_set() or (self._listen_gen != my_gen)
 
         def _capture() -> None:
             pcm_chunks = bytearray()
@@ -633,10 +691,10 @@ class VoiceIO:
 
             if on_partial_transcript is not None:
                 def _partial_loop() -> None:
-                    while not partial_stop.is_set():
+                    while not partial_stop.is_set() and not _is_stale():
                         partial_wakeup.wait(timeout=0.15)
                         partial_wakeup.clear()
-                        if partial_stop.is_set():
+                        if partial_stop.is_set() or _is_stale():
                             break
                         with partial_lock:
                             pcm_snap = pending_partial_pcm[0]
@@ -648,13 +706,13 @@ class VoiceIO:
                             raw_txt = self.transcribe_wav(wav_bytes, timeout=4.0)
                         except Exception:
                             continue
-                        if partial_stop.is_set():
+                        if partial_stop.is_set() or _is_stale():
                             continue
                         with partial_lock:
-                            if partial_stop.is_set():
+                            if partial_stop.is_set() or _is_stale():
                                 continue
                             clean_txt = partial_dedup.accept(raw_txt)
-                        if clean_txt:
+                        if clean_txt and not _is_stale():
                             try:
                                 on_partial_transcript(clean_txt)
                             except Exception:
@@ -669,6 +727,8 @@ class VoiceIO:
 
             proc: Optional[subprocess.Popen] = None
             try:
+                if _is_stale():
+                    return
                 proc = subprocess.Popen(
                     [
                         "pw-record",
@@ -681,13 +741,21 @@ class VoiceIO:
                     stderr=subprocess.DEVNULL,
                 )
                 with self._lock:
+                    if self._listen_gen != my_gen or self._stop_rec.is_set():
+                        # Cancelled while Popen was starting
+                        self._rec_proc = None
+                        try:
+                            proc.terminate()
+                        except Exception:
+                            pass
+                        return
                     self._rec_proc = proc
 
                 assert proc.stdout is not None
-                while not self._stop_rec.is_set():
+                while not self._stop_rec.is_set() and self._listen_gen == my_gen:
                     if (time.monotonic() - t0) >= max_duration_s:
                         break
-                    data = proc.stdout.read(chunk_bytes)
+                    data = self._read_pipe_chunk(proc.stdout, chunk_bytes, self._stop_rec, timeout_s=0.12)
                     if not data:
                         break
                     chunk_start_byte = len(pcm_chunks)
@@ -703,10 +771,11 @@ class VoiceIO:
 
                     rms = _pcm_rms(data)
                     level = min(1.0, rms * 8.5)
-                    try:
-                        on_level(level)
-                    except Exception:
-                        pass
+                    if not _is_stale():
+                        try:
+                            on_level(level)
+                        except Exception:
+                            pass
 
                     if rms > speech_rms_threshold:
                         if not speech_detected:
@@ -769,27 +838,35 @@ class VoiceIO:
                     partial_worker.join(timeout=0.05)
 
                 with self._lock:
-                    p = self._rec_proc
-                    self._rec_proc = None
-                if p and p.poll() is None:
+                    if proc is not None and self._rec_proc is proc:
+                        self._rec_proc = None
+                    if self._listen_gen == my_gen:
+                        self._listening = False
+                if proc and proc.poll() is None:
                     try:
-                        p.terminate()
-                        p.wait(timeout=1.0)
+                        proc.terminate()
+                        proc.wait(timeout=0.25)
                     except Exception:
                         try:
-                            p.kill()
+                            proc.kill()
                         except Exception:
                             pass
-                if p is not None and p.stdout is not None:
+                if proc is not None and proc.stdout is not None:
                     try:
-                        p.stdout.close()
+                        proc.stdout.close()
                     except Exception:
                         pass
-                self._listening = False
+
+            # If user explicitly cancelled/stopped recording, skip Whisper transcription and ghost commands.
+            cancelled = self._cancel_rec.is_set() or (self._listen_gen != my_gen)
+            if cancelled:
+                if ws_session is not None:
+                    ws_session.close()
                 try:
-                    on_level(0.0)
+                    on_done()
                 except Exception:
                     pass
+                return
 
             # Finalize transcript via WebSocket if active, else transparently fall back to HTTP Whisper
             final_txt = ""
@@ -803,7 +880,7 @@ class VoiceIO:
             elif ws_session is not None:
                 ws_session.close()
 
-            if not final_txt and len(pcm_chunks) >= sample_rate * 2 * 0.35:
+            if not final_txt and not self._cancel_rec.is_set() and self._listen_gen == my_gen and len(pcm_chunks) >= sample_rate * 2 * 0.35:
                 try:
                     wav_bytes = _pcm_to_wav(bytes(pcm_chunks), sample_rate)
                     final_txt = self.transcribe_wav(wav_bytes)
@@ -811,7 +888,7 @@ class VoiceIO:
                     final_txt = ""
 
             self.last_stt_transport = transport
-            if final_txt:
+            if final_txt and not self._cancel_rec.is_set() and self._listen_gen == my_gen:
                 try:
                     on_transcript(final_txt)
                 except Exception:
@@ -825,15 +902,30 @@ class VoiceIO:
         self._rec_thread.start()
         return True
 
-    def stop_listening(self) -> None:
-        self._stop_rec.set()
+    def stop_listening(self, *, cancel: bool = True) -> None:
         with self._lock:
+            self._stop_rec.set()
+            if cancel:
+                self._cancel_rec.set()
+            self._listen_gen += 1
+            self._listening = False
             p = self._rec_proc
-        if p and p.poll() is None:
-            try:
-                p.terminate()
-            except Exception:
-                pass
+            self._rec_proc = None
+        if p is not None:
+            if p.poll() is None:
+                try:
+                    p.terminate()
+                    p.wait(timeout=0.12)
+                except Exception:
+                    try:
+                        p.kill()
+                    except Exception:
+                        pass
+            if p.stdout is not None:
+                try:
+                    p.stdout.close()
+                except Exception:
+                    pass
 
     def start_barge_in_watch(
         self,
@@ -872,7 +964,7 @@ class VoiceIO:
 
                 assert proc.stdout is not None
                 while not self._stop_watch.is_set():
-                    data = proc.stdout.read(CHUNK_BYTES)
+                    data = self._read_pipe_chunk(proc.stdout, CHUNK_BYTES, self._stop_watch, timeout_s=0.15)
                     if not data:
                         break
                     # Yield cleanly when active recording owns the microphone & barge-in path

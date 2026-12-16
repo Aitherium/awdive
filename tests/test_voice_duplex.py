@@ -377,5 +377,180 @@ class TestBargeInAndTTSInterruption(unittest.TestCase):
         self.assertEqual(watch_triggers, [])
 
 
+class TestMicStopAndCancelRegression(unittest.TestCase):
+    def test_stop_listening_unblocks_silent_os_pipe_and_never_relits_level(self) -> None:
+        import os
+
+        r_fd, w_fd = os.pipe()
+        r_file = os.fdopen(r_fd, "rb", buffering=0)
+
+        class _PipeProc:
+            def __init__(self) -> None:
+                self.stdout = r_file
+                self.terminated = False
+                self._rc: Optional[int] = None
+
+            def poll(self) -> Optional[int]:
+                return self._rc
+
+            def terminate(self) -> None:
+                self.terminated = True
+                self._rc = -15
+
+            def kill(self) -> None:
+                self._rc = -9
+
+            def wait(self, timeout: Optional[float] = None) -> int:
+                return -15 if self._rc is None else self._rc
+
+        pipe_proc = _PipeProc()
+        vio = voice_io.VoiceIO("http://127.0.0.1:10004/v1/audio/transcriptions", "http://127.0.0.1:10004/v1/audio/speech")
+
+        levels_after_stop: List[float] = []
+        stopped_flag = {"stopped": False}
+        transcripts: List[str] = []
+        done_ev = threading.Event()
+        transcribe_called = {"n": 0}
+
+        def on_level(lv: float) -> None:
+            if stopped_flag["stopped"]:
+                levels_after_stop.append(lv)
+
+        def fake_transcribe(_wav: bytes, *, timeout: float = 20.0) -> str:
+            transcribe_called["n"] += 1
+            return "ghost command"
+
+        try:
+            with mock.patch.object(voice_io.shutil, "which", return_value="/usr/bin/pw-record"), \
+                 mock.patch.object(voice_io.subprocess, "Popen", return_value=pipe_proc), \
+                 mock.patch.object(vio, "transcribe_wav", side_effect=fake_transcribe):
+                started = vio.start_listening(
+                    on_level=on_level,
+                    on_transcript=transcripts.append,
+                    on_done=done_ev.set,
+                )
+                self.assertTrue(started)
+                self.assertTrue(vio.is_listening)
+                time.sleep(0.05)
+
+                t0 = time.monotonic()
+                stopped_flag["stopped"] = True
+                vio.stop_listening()
+                self.assertFalse(vio.is_listening)
+                self.assertTrue(done_ev.wait(timeout=0.8), "capture thread did not exit promptly on silent pipe")
+                elapsed = time.monotonic() - t0
+                self.assertLess(elapsed, 0.5)
+        finally:
+            try:
+                os.close(w_fd)
+            except OSError:
+                pass
+            try:
+                r_file.close()
+            except Exception:
+                pass
+
+        self.assertTrue(pipe_proc.terminated)
+        self.assertEqual(levels_after_stop, [], "on_level must never fire after stop_listening()")
+        self.assertEqual(transcribe_called["n"], 0, "manual cancel must not invoke Whisper transcription")
+        self.assertEqual(transcripts, [])
+
+    def test_daemon_mic_toggle_off_ignores_stale_level_and_resets_status(self) -> None:
+        from tests.test_takeover_submap import _make_test_daemon
+
+        class _LiveHUD:
+            def __init__(self) -> None:
+                self.visible = True
+                self.mic_states: List[tuple[bool, float]] = []
+                self._listening = False
+                self._status_text = "Ready · Press Ctrl+Space anytime"
+                self._status_lbl = self
+
+            @property
+            def is_mic_active(self) -> bool:
+                return self._listening
+
+            def set_text(self, t: str) -> None:
+                self._status_text = t
+
+            def get_text(self) -> str:
+                return self._status_text
+
+            def set_mic_state(self, listening: bool, level: float = 0.0) -> None:
+                self._listening = bool(listening)
+                self.mic_states.append((bool(listening), float(level)))
+
+            def get_visible(self) -> bool:
+                return self.visible
+
+            def present(self) -> None:
+                self.visible = True
+
+            def hide(self) -> None:
+                self.visible = False
+
+        class _ToggleVoice:
+            def __init__(self) -> None:
+                self.is_listening = False
+                self.on_level = None
+                self.on_done = None
+                self.stop_calls = 0
+
+            def start_listening(self, **kw) -> bool:
+                self.is_listening = True
+                self.on_level = kw["on_level"]
+                self.on_done = kw["on_done"]
+                return True
+
+            def stop_listening(self) -> None:
+                self.stop_calls += 1
+                self.is_listening = False
+
+            def stop_speaking(self) -> None:
+                pass
+
+        hud = _LiveHUD()
+        voice = _ToggleVoice()
+        daemon = _make_test_daemon(voice=voice)
+        daemon.hud = hud
+
+        # Toggle ON
+        self.assertTrue(daemon._handle_mic_toggle())
+        self.assertTrue(voice.is_listening)
+        self.assertTrue(hud.is_mic_active)
+        self.assertIn("Listening", hud._status_text)
+
+        # Toggle OFF
+        self.assertFalse(daemon._handle_mic_toggle())
+        self.assertFalse(voice.is_listening)
+        self.assertFalse(hud.is_mic_active)
+        self.assertIn("Ready", hud._status_text)
+
+        # Stale on_level(0.0) from exiting thread must NOT re-light the mic button!
+        assert voice.on_level is not None
+        voice.on_level(0.0)
+        self.assertFalse(hud.is_mic_active)
+        self.assertEqual(hud.mic_states[-1], (False, 0.0))
+
+        # Voice toggle via dispatch_command ON -> hide stops recording
+        resp_on = daemon.dispatch_command({"action": "voice"})
+        self.assertTrue(resp_on["ok"])
+        self.assertTrue(resp_on["listening"])
+        self.assertTrue(voice.is_listening)
+
+        resp_hide = daemon.dispatch_command({"action": "hide"})
+        self.assertTrue(resp_hide["ok"])
+        self.assertFalse(resp_hide["listening"])
+        self.assertFalse(voice.is_listening)
+        self.assertFalse(hud.is_mic_active)
+
+    def test_hud_show_and_focus_idle_callback_returns_false(self) -> None:
+        live_hud = Path.home() / ".local" / "lib" / "awdive" / "overlay_hud.py"
+        hud_path = live_hud if live_hud.is_file() else (Path(__file__).resolve().parents[1] / "awdive" / "overlay_hud.py")
+        hud_src = hud_path.read_text(encoding="utf-8")
+        self.assertNotIn("GLib.idle_add(self._entry.grab_focus)", hud_src)
+        self.assertIn("self._entry.grab_focus(), False", hud_src)
+
+
 if __name__ == "__main__":
     unittest.main()

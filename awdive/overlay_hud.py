@@ -452,7 +452,7 @@ class AnnotationOverlayWindow(Gtk.Window):
         if self._has_visuals():
             if not self.get_visible():
                 self.present()
-                GLib.idle_add(self._apply_click_through)
+                GLib.idle_add(lambda: (self._apply_click_through(), False)[1])
             if not self._tick_id:
                 self._tick_id = GLib.timeout_add(24, self._on_tick)
             self._area.queue_draw()
@@ -950,6 +950,7 @@ class AwdiveHudWindow(Gtk.Window):
         self._is_global_submap_active = is_global_submap_active
         self._last_esc_ts = 0.0
         self._active = False
+        self._listening = False
         self._syncing_ui = False
 
         self.set_decorated(False)
@@ -1171,8 +1172,12 @@ class AwdiveHudWindow(Gtk.Window):
         self._entry.set_text("")
         self._on_submit(txt)
 
+    @property
+    def is_mic_active(self) -> bool:
+        return bool(self._listening)
+
     def _handle_stop_click(self, *_args: Any) -> None:
-        if self._active:
+        if self._active or self._listening:
             self._on_stop()
         else:
             self._on_clear_annotations()
@@ -1182,6 +1187,10 @@ class AwdiveHudWindow(Gtk.Window):
         if keyval == Gdk.KEY_Escape:
             # When the global awdive_active Hyprland submap is active, Escape is routed via esc-tap
             if self._is_global_submap_active and self._is_global_submap_active():
+                return True
+            if self._listening and not self._active:
+                self._last_esc_ts = 0.0
+                self._on_stop()
                 return True
             now = time.monotonic()
             if (now - self._last_esc_ts) <= 0.55:
@@ -1256,14 +1265,19 @@ class AwdiveHudWindow(Gtk.Window):
         self._refresh_labels()
 
     def set_mic_state(self, listening: bool, level: float = 0.0) -> None:
-        if listening:
+        self._listening = bool(listening)
+        if self._listening:
             bars = "▁▂▃▄▅▆▇█"
-            idx = min(len(bars) - 1, int(round(level * (len(bars) - 1))))
-            self._mic_btn.set_label(f"🎙 {bars[idx]}")
+            idx = min(len(bars) - 1, max(0, int(round(level * (len(bars) - 1)))))
+            self._mic_btn.set_label(f"⏹ {bars[idx]}")
             self._mic_btn.add_css_class("mic-live")
+            self._mic_btn.set_tooltip_text("Recording… click to stop (or press Esc)")
         else:
             self._mic_btn.set_label("🎙 Voice")
             self._mic_btn.remove_css_class("mic-live")
+            self._mic_btn.set_tooltip_text("Speak to awdive (local Whisper STT) — click again to stop")
+        if hasattr(self, "_stop_btn"):
+            self._stop_btn.set_label("■ Stop" if (self._active or self._listening) else "✕ Close")
 
     def update_engine_state(self, st: Dict[str, Any]) -> None:
         self._active = bool(st.get("active"))
@@ -1276,7 +1290,7 @@ class AwdiveHudWindow(Gtk.Window):
             self._shell.add_css_class("paused")
 
         self._resume_btn.set_visible(paused)
-        self._stop_btn.set_label("■ Stop" if self._active else "✕ Close")
+        self._stop_btn.set_label("■ Stop" if (self._active or self._listening) else "✕ Close")
         lat = st.get("last_latency_ms") or 0
         model = st.get("vision_model") or ""
         suffix = f"  [{model} · {int(lat)}ms]" if lat and model else (f"  [{model}]" if model else "")
@@ -1293,4 +1307,4 @@ class AwdiveHudWindow(Gtk.Window):
 
     def show_and_focus(self) -> None:
         self.present()
-        GLib.idle_add(self._entry.grab_focus)
+        GLib.idle_add(lambda: (self._entry.grab_focus(), False)[1])

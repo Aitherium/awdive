@@ -202,6 +202,7 @@ class AwdiveDaemon:
         self._last_esc_ts = 0.0
         self._esc_window_s = ESC_DOUBLE_TAP_WINDOW_S
         self._ui_ready = False
+        self._mic_session_gen = 0
 
         self.voice = VoiceIO(
             stt_url=str(self.cfg.get("stt_url")),
@@ -539,13 +540,23 @@ class AwdiveDaemon:
     def _handle_submit(self, text: str) -> None:
         self.engine.start_task(text)
 
-    def _on_voice_partial(self, txt: str) -> None:
+    def _is_voice_listening(self) -> bool:
+        return bool(getattr(self.voice, "is_listening", False))
+
+    def _on_voice_partial(self, txt: str, *, gen: Optional[int] = None) -> None:
+        if gen is not None and gen != getattr(self, "_mic_session_gen", gen):
+            return
+        if not self._is_voice_listening():
+            return
         clean = " ".join(str(txt or "").split()).strip()
         if not clean:
             return
         self._ui_call(
             lambda: self.hud._status_lbl.set_text(f"Hearing: {clean[:66]}…")
-            if self.hud and hasattr(self.hud, "_status_lbl")
+            if self.hud
+            and hasattr(self.hud, "_status_lbl")
+            and (gen is None or gen == getattr(self, "_mic_session_gen", gen))
+            and self._is_voice_listening()
             else None
         )
         accept_partial = getattr(self.engine, "accept_partial_transcript", None)
@@ -559,51 +570,107 @@ class AwdiveDaemon:
         self.voice.stop_speaking()
         self._ui_call(
             lambda: self.hud._status_lbl.set_text("Listening (barge-in)…")
-            if self.hud and hasattr(self.hud, "_status_lbl")
+            if self.hud and hasattr(self.hud, "_status_lbl") and self._is_voice_listening()
             else None
         )
 
-    def _handle_mic_toggle(self) -> None:
-        if self.voice.is_listening:
+    def _reset_listening_status_if_stale(self, *, force: bool = False) -> None:
+        if not self.hud or not hasattr(self.hud, "_status_lbl"):
+            return
+        lbl = self.hud._status_lbl
+        cur = ""
+        get_text = getattr(lbl, "get_text", None)
+        if callable(get_text):
+            try:
+                cur = str(get_text() or "")
+            except Exception:
+                cur = ""
+        if force or cur.startswith("Listening") or cur.startswith("Hearing:"):
+            lbl.set_text("Ready · Press Ctrl+Space anytime")
+
+    def _stop_mic_and_reset_ui(self, *, reset_status: bool = True) -> None:
+        self._mic_session_gen = getattr(self, "_mic_session_gen", 0) + 1
+        try:
             self.voice.stop_listening()
+        except Exception:
+            pass
+
+        def _clear() -> None:
             if self.hud:
                 self.hud.set_mic_state(False, 0.0)
-            return
+                if reset_status:
+                    self._reset_listening_status_if_stale(force=True)
+
+        self._ui_call(_clear)
+
+    def _handle_mic_toggle(self, *, force: Optional[bool] = None) -> bool:
+        currently_on = bool(
+            self._is_voice_listening()
+            or (self.hud is not None and bool(getattr(self.hud, "is_mic_active", False)))
+        )
+        if force is False or (force is None and currently_on):
+            self._stop_mic_and_reset_ui(reset_status=True)
+            return False
+        if force is True and currently_on:
+            return True
 
         self._stop_barge_in_watch()
+        self._mic_session_gen = getattr(self, "_mic_session_gen", 0) + 1
+        my_gen = self._mic_session_gen
+
         if self.hud:
             self.hud.set_mic_state(True, 0.1)
-            self.hud._status_lbl.set_text("Listening… speak naturally (auto-sends on pause)")
+            if hasattr(self.hud, "_status_lbl"):
+                self.hud._status_lbl.set_text("Listening… speak naturally (click ⏹ or Esc to stop)")
 
         listen_kwargs: Dict[str, Any] = {
-            "on_level": lambda lv: self._ui_call(lambda: self._set_mic_ui(True, lv)),
-            "on_transcript": lambda txt: self._ui_call(lambda: self._on_voice_transcript(txt)),
-            "on_done": lambda: self._ui_call(lambda: self._set_mic_ui(False, 0.0)),
+            "on_level": lambda lv, g=my_gen: self._ui_call(lambda: self._set_mic_ui(True, lv, gen=g)),
+            "on_transcript": lambda txt, g=my_gen: self._ui_call(lambda: self._on_voice_transcript(txt, gen=g)),
+            "on_done": lambda g=my_gen: self._ui_call(lambda: self._set_mic_ui(False, 0.0, gen=g)),
         }
         try:
             sig = inspect.signature(self.voice.start_listening)
             params = sig.parameters
             has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
             if has_varkw or "on_partial_transcript" in params:
-                listen_kwargs["on_partial_transcript"] = self._on_voice_partial
+                listen_kwargs["on_partial_transcript"] = lambda txt, g=my_gen: self._on_voice_partial(txt, gen=g)
             if has_varkw or "on_barge_in" in params:
                 listen_kwargs["on_barge_in"] = self._on_voice_barge_in
         except (TypeError, ValueError):
             pass
 
-        self.voice.start_listening(**listen_kwargs)
+        started = bool(self.voice.start_listening(**listen_kwargs))
+        if not started:
+            self._mic_session_gen += 1
+            if self.hud:
+                self.hud.set_mic_state(False, 0.0)
+                if hasattr(self.hud, "_status_lbl"):
+                    self.hud._status_lbl.set_text("Microphone unavailable (pw-record not ready)")
+            return False
+
         bridge = self._maybe_bridge()
         if bridge is not None:
             bridge.emit_neuron_pulse_async("voice", "fairy_voice", 0.85, "Voice listening started")
+        return True
 
-    def _set_mic_ui(self, listening: bool, lv: float) -> bool:
+    def _set_mic_ui(self, listening: bool, lv: float, *, gen: Optional[int] = None) -> bool:
+        if gen is not None and gen != getattr(self, "_mic_session_gen", gen):
+            return False
+        if listening and not self._is_voice_listening():
+            return False
         if self.hud:
-            self.hud.set_mic_state(listening, lv)
+            self.hud.set_mic_state(bool(listening), lv if listening else 0.0)
+            if not listening:
+                self._reset_listening_status_if_stale(force=False)
         return False
 
-    def _on_voice_transcript(self, txt: str) -> bool:
+    def _on_voice_transcript(self, txt: str, *, gen: Optional[int] = None) -> bool:
+        if gen is not None and gen != getattr(self, "_mic_session_gen", gen):
+            return False
         if self.hud:
-            self.hud._status_lbl.set_text(f"Heard: {txt[:70]}")
+            self.hud.set_mic_state(False, 0.0)
+            if hasattr(self.hud, "_status_lbl"):
+                self.hud._status_lbl.set_text(f"Heard: {txt[:70]}")
         bridge = self._maybe_bridge()
         if bridge is not None and txt:
             bridge.emit_neuron_pulse_async("voice", "fairy_voice", 0.9, f"Voice command: {txt[:90]}")
@@ -613,7 +680,7 @@ class AwdiveDaemon:
     def _handle_stop(self, reason: str = "Stopped by user") -> None:
         try:
             self._stop_barge_in_watch()
-            self.voice.stop_listening()
+            self._stop_mic_and_reset_ui(reset_status=True)
             self.voice.stop_speaking()
             self.engine.stop(reason=reason)
             if getattr(self, "_sandbox_auto_owned", False):
@@ -1266,6 +1333,7 @@ class AwdiveDaemon:
                 "scope_window": str(self.cfg.get("scope_window") or ""),
                 "submap_active": self.submap_active,
                 "sandbox_active": self._is_sandbox_active(),
+                "listening": bool(getattr(self.voice, "is_listening", False)),
             }
 
         if action == "status":
@@ -1280,6 +1348,7 @@ class AwdiveDaemon:
                 "ok": True,
                 "version": __version__,
                 "hud_visible": bool(self.hud and self.hud.get_visible()),
+                "listening": bool(getattr(self.voice, "is_listening", False)),
                 "os_preset": self.theme.get("preset"),
                 "os_brand": self.theme.get("brand_name"),
                 "ui_shell": self.theme.get("ui_shell", "aitheros"),
@@ -1362,6 +1431,8 @@ class AwdiveDaemon:
                     self._handle_stop()
                     return False
                 if self.hud.get_visible():
+                    if self._is_voice_listening() or getattr(self.hud, "is_mic_active", False):
+                        self._stop_mic_and_reset_ui(reset_status=True)
                     self.hud.hide()
                 else:
                     self.theme = load_os_theme(self.cfg)
@@ -1385,8 +1456,9 @@ class AwdiveDaemon:
             return {"ok": True, "action": "show", "mode": mode}
 
         if action == "hide":
+            self._stop_mic_and_reset_ui(reset_status=True)
             GLib.idle_add(lambda: (self.hud.hide() if self.hud else None, False)[1])
-            return {"ok": True, "action": "hide"}
+            return {"ok": True, "action": "hide", "listening": False}
 
         if action in ("run", "guide", "background"):
             goal = str(cmd.get("goal") or cmd.get("prompt") or "").strip()
@@ -1465,7 +1537,7 @@ class AwdiveDaemon:
             return {"ok": True, "action": "annotate", "count": len(conv)}
 
         if action == "clear":
-            GLib.idle_add(self._handle_clear_annotations)
+            GLib.idle_add(lambda: (self._handle_clear_annotations(), False)[1])
             return {"ok": True, "action": "clear"}
 
         if action == "stop":
@@ -1477,13 +1549,36 @@ class AwdiveDaemon:
             return {
                 "ok": True,
                 "action": "stop",
+                "listening": False,
                 "submap_reset": True,
                 "annotations_cleared": cleared,
             }
 
+        if action in ("voice_stop", "voice-stop"):
+            self._stop_mic_and_reset_ui(reset_status=True)
+            return {"ok": True, "action": "voice_stop", "listening": False}
+
         if action == "voice":
-            self._ui_call(lambda: (self.hud.present() if self.hud else None, self._handle_mic_toggle()))
-            return {"ok": True, "action": "voice"}
+            raw_state = cmd.get("state")
+            force: Optional[bool] = None
+            if _parse_bool(cmd.get("stop"), False):
+                force = False
+            elif raw_state is not None:
+                s_val = str(raw_state).strip().lower()
+                if s_val in ("off", "stop", "false", "0"):
+                    force = False
+                elif s_val in ("on", "start", "true", "1"):
+                    force = True
+            currently_on = bool(
+                self._is_voice_listening()
+                or (self.hud is not None and bool(getattr(self.hud, "is_mic_active", False)))
+            )
+            want_stop = (force is False) or (force is None and currently_on)
+            if want_stop:
+                self._stop_mic_and_reset_ui(reset_status=True)
+                return {"ok": True, "action": "voice", "listening": False}
+            self._ui_call(lambda: (self.hud.present() if self.hud else None, self._handle_mic_toggle(force=True)))
+            return {"ok": True, "action": "voice", "listening": True}
 
         if action == "settings":
             updates = cmd.get("updates") if isinstance(cmd.get("updates"), dict) else {}
@@ -1643,6 +1738,8 @@ class AwdiveDaemon:
                     data["action"] = "swarm"
                 elif p == "instant":
                     data["action"] = "instant"
+                elif p == "voice/stop":
+                    data["action"] = "voice_stop"
                 elif p == "background":
                     data["action"] = "background"
                 else:
