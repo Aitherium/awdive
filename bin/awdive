@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/python3
 """awdive — Sovereign real-time voice & vision desktop agent for awnix / AitherOS / UprizeOS.
 
 Real-time voice + live-video multimodal computer-use agent with:
@@ -41,11 +41,37 @@ import importlib
 import json
 import os
 import socket
+import ssl
 import subprocess
 import sys
 import time
+import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List
+
+
+def _ensure_system_python() -> None:
+    """Re-exec with /usr/bin/python3 when invoked under an isolated venv lacking numpy/gi."""
+    if os.environ.get("_AWDIVE_REEXEC") == "1":
+        return
+    sys_py = "/usr/bin/python3"
+    if not os.path.isfile(sys_py):
+        return
+    try:
+        if os.path.realpath(sys.executable) == os.path.realpath(sys_py):
+            return
+    except OSError:
+        pass
+    try:
+        import numpy  # noqa: F401
+        return
+    except ModuleNotFoundError:
+        env = dict(os.environ)
+        env["_AWDIVE_REEXEC"] = "1"
+        os.execve(sys_py, [sys_py, *sys.argv], env)
+
+
+_ensure_system_python()
 
 LIB_DIR = Path.home() / ".local" / "lib"
 if str(LIB_DIR) not in sys.path:
@@ -196,9 +222,40 @@ def run_self_test() -> int:
         results["checks"]["screen_stream"] = {"ok": False, "error": str(exc)}
         all_ok = False
 
-    # 4. Vision backend discovery
+    # 4. Vision backend discovery & real liveness verification
     v_url, v_model = probe_vision_backend(cfg)
-    results["checks"]["vision_backend"] = {"ok": bool(v_url and v_model), "url": v_url, "model": v_model}
+    v_reachable = False
+    v_probe_err = ""
+    if v_url:
+        try:
+            v_base = v_url.rstrip("/")
+            if v_base.endswith("/v1/chat/completions"):
+                v_models_url = v_base[: -len("/chat/completions")] + "/models"
+            elif v_base.endswith("/chat/completions"):
+                v_models_url = v_base[: -len("/chat/completions")] + "/models"
+            else:
+                v_models_url = v_base + "/v1/models"
+            ctx = None
+            if v_models_url.startswith("https://"):
+                ctx = ssl.create_default_context()
+                ctx.check_hostname = False
+                ctx.verify_mode = ssl.CERT_NONE
+            with urllib.request.urlopen(v_models_url, timeout=2.5, context=ctx) as resp:
+                v_reachable = 200 <= int(getattr(resp, "status", 200) or 200) < 400
+        except Exception as exc:
+            v_probe_err = str(exc)
+    v_ok = bool(v_url and v_model and v_reachable)
+    v_entry: Dict[str, Any] = {
+        "ok": v_ok,
+        "reachable": v_reachable,
+        "url": v_url,
+        "model": v_model,
+    }
+    if v_probe_err:
+        v_entry["error"] = v_probe_err
+    results["checks"]["vision_backend"] = v_entry
+    if not v_ok:
+        all_ok = False
 
     # 5. Safety guardrail classifier check
     r_high = is_high_risk_action({"type": "click", "label": "Delete all files"})
@@ -375,7 +432,12 @@ def main(argv: List[str]) -> int:
     pov.add_argument("--kind", default="observation", help="Observation kind when using --push")
 
     psw = sub.add_parser("swarm")
-    psw.add_argument("--route", default="auto", choices=["auto", "a2a", "agent"], help="Preferred Neuron Swarm route")
+    psw.add_argument(
+        "--route",
+        default="auto",
+        choices=["auto", "a2a", "agent", "harness", "fusion"],
+        help="Preferred Neuron Swarm / awsh / harness / Copilot Fusion route",
+    )
     psw.add_argument("--spirit", default=None, help="Optional spirit neuron target for A2A dispatch")
     psw.add_argument("--mode", default=None, help="Optional A2A mesh routing mode (a2a_mesh|local_5070)")
     psw.add_argument("goal", nargs="+")

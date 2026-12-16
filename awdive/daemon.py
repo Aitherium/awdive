@@ -10,8 +10,11 @@ import os
 import re
 import signal
 import socket
+import stat
+import sys
 import threading
 import time
+import traceback
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -67,6 +70,38 @@ _FALLBACK_HARD_DENY_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
     ("fork_bomb", re.compile(r":\(\)\s*\{")),
     ("world_chmod_root", re.compile(r"\bchmod\s+-R\s+777\s+/")),
 )
+
+
+def _ensure_wayland_env() -> Optional[str]:
+    """Ensure WAYLAND_DISPLAY and XDG_RUNTIME_DIR point to a live Wayland socket before GTK init."""
+    rt_dir = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
+    if not os.environ.get("XDG_RUNTIME_DIR") and rt_dir.is_dir():
+        os.environ["XDG_RUNTIME_DIR"] = str(rt_dir)
+
+    def _is_socket(p: Path) -> bool:
+        try:
+            return stat.S_ISSOCK(p.stat().st_mode)
+        except OSError:
+            return False
+
+    cur = os.environ.get("WAYLAND_DISPLAY", "").strip()
+    if cur:
+        p = Path(cur) if cur.startswith("/") else (rt_dir / cur)
+        if _is_socket(p):
+            return cur
+
+    if rt_dir.is_dir():
+        try:
+            candidates = sorted(
+                p for p in rt_dir.iterdir()
+                if p.name.startswith("wayland-") and not p.name.endswith(".lock") and _is_socket(p)
+            )
+        except OSError:
+            candidates = []
+        if candidates:
+            os.environ["WAYLAND_DISPLAY"] = candidates[0].name
+            return candidates[0].name
+    return cur or None
 
 
 def _load_optional_awdive_module(mod_name: str) -> Any:
@@ -884,6 +919,7 @@ class AwdiveDaemon:
         goal = str(cmd.get("goal") or cmd.get("prompt") or cmd.get("message") or "").strip()
         if not goal:
             return {"ok": False, "action": "swarm", "error": "goal required"}
+        route = str(cmd.get("route") or "auto").strip().lower() or "auto"
         bridge = self._get_bridge()
         ctx = dict(cmd.get("context")) if isinstance(cmd.get("context"), dict) else {}
         if _parse_bool(cmd.get("include_omnivision"), True) and "omnivision_latest" not in ctx:
@@ -894,15 +930,33 @@ class AwdiveDaemon:
                     ctx["omnivision_latest"] = str(latest.get("observation"))[:220]
             except Exception:
                 pass
+
+        def _hud_notice(msg: str) -> None:
+            def _apply() -> None:
+                if self.hud is not None:
+                    if hasattr(self.hud, "show_notice"):
+                        self.hud.show_notice(msg)
+                    elif hasattr(self.hud, "_status_lbl"):
+                        self.hud._status_lbl.set_text(msg)
+            self._ui_call(_apply)
+
+        _hud_notice(f"Swarm ({route}): {goal[:64]}")
         res = bridge.dispatch_neuron_swarm(
             goal,
             context=ctx or None,
-            route=str(cmd.get("route") or "auto"),
+            route=route,
             spirit=cmd.get("spirit"),
             mode=cmd.get("mode"),
             session_id=cmd.get("session_id"),
             timeout_s=cmd.get("timeout_s"),
         )
+        if res.get("ok"):
+            backend = str(res.get("backend") or route)
+            lat = res.get("latency_ms", 0)
+            _hud_notice(f"Swarm ready · {backend} ({lat}ms)")
+        else:
+            err_s = str(res.get("error") or "swarm failed")[:72]
+            _hud_notice(f"Swarm error: {err_s}")
         return {"action": "swarm", **res}
 
     def _handle_sandbox(self, cmd: Dict[str, Any]) -> Dict[str, Any]:
@@ -1779,18 +1833,35 @@ class AwdiveDaemon:
         threading.Thread(target=srv.serve_forever, name="awdive-http", daemon=True).start()
 
     def run(self) -> int:
+        _ensure_wayland_env()
+        if not Gtk.init_check():
+            print(
+                f"awdive daemon: Gtk.init_check() failed (WAYLAND_DISPLAY={os.environ.get('WAYLAND_DISPLAY')!r}, "
+                f"XDG_RUNTIME_DIR={os.environ.get('XDG_RUNTIME_DIR')!r}); exiting so systemd can retry.",
+                file=sys.stderr,
+                flush=True,
+            )
+            return 1
         PID_PATH.write_text(f"{os.getpid()}\n", encoding="utf-8")
         atexit.register(self._reset_drive_submap, force=True)
         atexit.register(self._get_sandbox().cleanup_all)
         app = Gtk.Application(application_id="com.aitherium.awnix.awdive")
+        init_failed: List[BaseException] = []
 
         def _on_activate(_app: Gtk.Application) -> None:
-            app.hold()  # Stay pre-warmed even when HUD is hidden
-            # Guarantee clean submap state on startup (recovers from any prior crash)
-            self._reset_drive_submap(force=True)
-            self._build_ui()
-            self._start_unix_socket()
-            self._start_http_server()
+            try:
+                # Guarantee clean submap state on startup (recovers from any prior crash)
+                self._reset_drive_submap(force=True)
+                self._build_ui()
+                self._start_unix_socket()
+                self._start_http_server()
+            except BaseException as exc:
+                init_failed.append(exc)
+                traceback.print_exc(file=sys.stderr)
+                sys.stderr.flush()
+                app.quit()
+                return
+            app.hold()  # Stay pre-warmed even when HUD is hidden (only AFTER UI+IPC bind!)
             bridge = self._maybe_bridge()
             if bridge is not None:
                 bridge.probe_integrations_async()
@@ -1826,6 +1897,7 @@ class AwdiveDaemon:
         GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, _shutdown)
         GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGINT, _shutdown)
         try:
-            return app.run(None)
+            rc = app.run(None)
+            return 1 if init_failed else rc
         finally:
             self._reset_drive_submap(force=True)

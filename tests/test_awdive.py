@@ -103,6 +103,95 @@ class TestAwdiveCore(unittest.TestCase):
         if kmap is not None:
             self.assertIn(b"xkb_keymap", kmap)
 
+    def test_vision_backend_custom_url_fails_over_to_live_endpoint(self) -> None:
+        from unittest import mock
+        from awdive import agent_engine
+
+        class _Resp:
+            def __init__(self, payload: dict) -> None:
+                self._raw = json.dumps(payload).encode("utf-8")
+
+            def read(self) -> bytes:
+                return self._raw
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        def _fake_urlopen(url, timeout=2.0, context=None):
+            u = str(url)
+            if "127.0.0.1:10000" in u:
+                raise OSError("local model offline")
+            if "127.0.0.1:18150" in u:
+                return _Resp({"data": [{"id": "aitherzeal-35b", "aither": {"available": True}}]})
+            raise OSError("offline")
+
+        with mock.patch.object(agent_engine.urllib.request, "urlopen", side_effect=_fake_urlopen):
+            v_url, v_model = agent_engine.probe_vision_backend({
+                "vision_url": "http://127.0.0.1:10000/v1/chat/completions",
+                "vision_model": "bonsai2.5-27b-5070",
+                "vision_endpoints": ["https://127.0.0.1:18150/v1/chat/completions"],
+            })
+        self.assertEqual(v_url, "https://127.0.0.1:18150/v1/chat/completions")
+        self.assertEqual(v_model, "aitherzeal-35b")
+
+    def test_ensure_wayland_env_discovers_socket(self) -> None:
+        import os
+        import socket as _sock
+        from unittest import mock
+        from awdive.daemon import _ensure_wayland_env
+
+        with tempfile.TemporaryDirectory() as td:
+            sock_path = Path(td) / "wayland-7"
+            s = _sock.socket(_sock.AF_UNIX, _sock.SOCK_STREAM)
+            try:
+                s.bind(str(sock_path))
+                with mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": td, "WAYLAND_DISPLAY": ""}, clear=False):
+                    found = _ensure_wayland_env()
+                    self.assertEqual(found, "wayland-7")
+                    self.assertEqual(os.environ["WAYLAND_DISPLAY"], "wayland-7")
+            finally:
+                s.close()
+
+    def test_swarm_harness_and_fusion_sovereign_routes(self) -> None:
+        from unittest import mock
+        from awdive.omnivision_neurons import OmniVisionNeuronBridge
+
+        br = OmniVisionNeuronBridge(
+            contextd_url="",
+            mission_control_url="",
+            agent_url="",
+            awdesk_url="",
+            harness_url="http://127.0.0.1:8362",
+            fusion_url="https://127.0.0.1:8150",
+        )
+        seen: list[tuple[str, str, dict]] = []
+
+        def _fake_http(method, url, payload=None, headers=None, timeout_s=None):
+            seen.append((method, url, payload or {}))
+            if url.endswith("/solve"):
+                return (True, 200, {"session_id": "sess-99", "summary": "Harness solved"}, "")
+            if url.endswith("/v1/fusion/run"):
+                return (True, 200, {"ok": True, "summary": "Fusion sovereign done"}, "")
+            return (False, 404, None, "not found")
+
+        try:
+            with mock.patch.object(br, "_http_json", side_effect=_fake_http):
+                r_h = br.dispatch_neuron_swarm("fix bug", route="harness")
+                r_f = br.dispatch_neuron_swarm("refactor engine", route="fusion")
+            self.assertTrue(r_h["ok"])
+            self.assertEqual(r_h["backend"], "adk_harness")
+            self.assertEqual(r_h["session_id"], "sess-99")
+            self.assertTrue(r_f["ok"])
+            self.assertEqual(r_f["backend"], "copilot_fusion")
+            self.assertEqual(r_f["preset"], "sovereign")
+            fusion_payload = [p for _m, u, p in seen if u.endswith("/v1/fusion/run")][0]
+            self.assertEqual(fusion_payload["preset"], "sovereign")
+        finally:
+            br.close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -5,8 +5,8 @@ After=graphical-session.target awnix-stt.service
 [Service]
 Type=simple
 KillMode=process
-ExecStartPre=/bin/sh -c 'for i in $(seq 1 30); do [ -S "${XDG_RUNTIME_DIR:-%t}/${WAYLAND_DISPLAY:-wayland-1}" ] && exit 0; sleep 0.5; done'
-ExecStart=%h/.local/bin/awdive daemon
+ExecStartPre=/bin/sh -c 'rt="${XDG_RUNTIME_DIR:-%t}"; for i in $(seq 1 40); do for s in "$rt"/${WAYLAND_DISPLAY:-wayland-*}; do [ -S "$s" ] && exit 0; done; sleep 0.5; done; exit 1'
+ExecStart=/usr/bin/python3 %h/.local/bin/awdive daemon
 Restart=always
 RestartSec=2
 Environment=PYTHONUNBUFFERED=1

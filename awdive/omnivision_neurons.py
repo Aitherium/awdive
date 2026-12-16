@@ -27,13 +27,16 @@ from __future__ import annotations
 
 import concurrent.futures
 import datetime as _dt
+import ipaddress
 import json
 import os
 import re
 import shutil
+import ssl
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from pathlib import Path
@@ -43,6 +46,8 @@ DEFAULT_CONTEXTD_URL = "http://127.0.0.1:9447"
 DEFAULT_MISSION_CONTROL_URL = "http://127.0.0.1:9446"
 DEFAULT_AGENT_URL = "http://127.0.0.1:10001"
 DEFAULT_AWDESK_URL = "http://127.0.0.1:47931"
+DEFAULT_HARNESS_URL = "http://127.0.0.1:8362"
+DEFAULT_FUSION_URL = "https://127.0.0.1:8150"
 
 # Canonical mapping from awdive functional domains / pillars to Six Pillars + Active Neurons
 # in awnix-mission-control's CognitiveSpine (`SYSTEM_NEURONS` + `SPIRIT_NEURONS`).
@@ -227,6 +232,8 @@ class OmniVisionNeuronBridge:
         mission_control_url: Optional[str] = None,
         agent_url: Optional[str] = None,
         awdesk_url: Optional[str] = None,
+        harness_url: Optional[str] = None,
+        fusion_url: Optional[str] = None,
         observations_path: Optional[Path] = None,
         state_path: Optional[Path] = None,
         daemon_token_path: Optional[Path] = None,
@@ -251,6 +258,16 @@ class OmniVisionNeuronBridge:
         self.awdesk_url = _normalize_url(
             env_desk if awdesk_url is None else awdesk_url,
             DEFAULT_AWDESK_URL,
+        )
+        env_harness = os.environ.get("AWDIVE_HARNESS_URL") or os.environ.get("AITHER_AWSH_URL")
+        self.harness_url = _normalize_url(
+            env_harness if harness_url is None else harness_url,
+            DEFAULT_HARNESS_URL,
+        )
+        env_fusion = os.environ.get("AWDIVE_FUSION_URL") or os.environ.get("AITHER_ROUTER_URL")
+        self.fusion_url = _normalize_url(
+            env_fusion if fusion_url is None else fusion_url,
+            DEFAULT_FUSION_URL,
         )
         self.observations_path = (
             Path(observations_path).expanduser() if observations_path is not None else _default_observations_path()
@@ -294,6 +311,44 @@ class OmniVisionNeuronBridge:
             pass
         return ""
 
+    def _read_harness_token(self) -> str:
+        for k in ("AWSH_TOKEN", "AITHER_HARNESS_TOKEN", "AITHER_AWSH_TOKEN"):
+            v = os.environ.get(k, "").strip()
+            if v:
+                return v
+        for fname in ("harness_token", "awdesk-awcopilot-harness-token", "daemon-token"):
+            p = Path.home() / ".aither" / fname
+            try:
+                if p.is_file():
+                    raw = p.read_text(encoding="utf-8", errors="ignore").strip()
+                    if raw:
+                        return raw
+            except OSError:
+                continue
+        return ""
+
+    @staticmethod
+    def _ssl_context_for(url: str) -> Optional[ssl.SSLContext]:
+        parsed = urllib.parse.urlparse(url)
+        if parsed.scheme != "https":
+            return None
+        host = (parsed.hostname or "").strip().lower().strip("[]")
+        if host in ("127.0.0.1", "localhost", "::1"):
+            ctx = ssl.create_default_context()
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+            return ctx
+        try:
+            ip = ipaddress.ip_address(host)
+            if not ip.is_global:
+                ctx = ssl.create_default_context()
+                ctx.check_hostname = False
+                ctx.verify_mode = ssl.CERT_NONE
+                return ctx
+        except ValueError:
+            pass
+        return ssl.create_default_context()
+
     def _http_json(
         self,
         method: str,
@@ -319,7 +374,8 @@ class OmniVisionNeuronBridge:
         timeout = self.http_timeout_s if timeout_s is None else float(timeout_s)
         req = urllib.request.Request(url, data=data, headers=req_headers, method=method.upper())
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            ctx = self._ssl_context_for(url)
+            with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
                 code = int(getattr(resp, "status", 200) or 200)
                 raw = resp.read().decode("utf-8", errors="replace").strip()
                 if not raw:
@@ -640,6 +696,17 @@ class OmniVisionNeuronBridge:
 
         # Fire a non-blocking routing pulse into Six Pillars / contextd
         self.emit_neuron_pulse_async("swarm", "mcts_router", 0.9, f"Swarm dispatch: {clean_goal[:110]}")
+        if self.contextd_url:
+            self._submit_async(
+                self._http_json,
+                "POST",
+                f"{self.contextd_url}/event",
+                {
+                    "type": "awdive.swarm.dispatch",
+                    "source": "awdive",
+                    "payload": {"goal": clean_goal[:200], "route": str(route or "auto")},
+                },
+            )
 
         clean_route = str(route or "auto").strip().lower()
         order: List[str]
@@ -647,6 +714,10 @@ class OmniVisionNeuronBridge:
             order = ["mission_control_a2a"]
         elif clean_route in ("agent", "awsh", "awsh-agent"):
             order = ["awsh_agent"]
+        elif clean_route in ("harness", "adk", "adk-harness"):
+            order = ["adk_harness", "awsh_agent"]
+        elif clean_route in ("fusion", "copilot", "copilot-fusion"):
+            order = ["copilot_fusion", "adk_harness", "awsh_agent"]
         else:
             order = ["mission_control_a2a", "awsh_agent"]
 
@@ -752,6 +823,134 @@ class OmniVisionNeuronBridge:
                         }
                     err = "empty agent response"
                 attempts.append({"backend": "awsh_agent", "status": code, "error": err or "failed"})
+
+            elif target == "adk_harness" and self.harness_url:
+                hdrs = {}
+                htok = self._read_harness_token()
+                if htok:
+                    hdrs["Authorization"] = f"Bearer {htok}"
+                solve_payload: Dict[str, Any] = {
+                    "prompt": prompt,
+                    "cwd": str(ctx_dict.get("cwd") or os.getcwd()),
+                    "harness": str(mode or "awdk"),
+                    "timeout": max(10, int(timeout)),
+                }
+                ok, code, body, err = self._http_json(
+                    "POST",
+                    f"{self.harness_url}/solve",
+                    solve_payload,
+                    headers=hdrs or None,
+                    timeout_s=timeout + 5.0,
+                )
+                if not ok and code in (404, 405, 501):
+                    sp_ok, sp_code, sp_body, sp_err = self._http_json(
+                        "POST",
+                        f"{self.harness_url}/sessions",
+                        {
+                            "harness": str(mode or "awdk"),
+                            "cwd": str(ctx_dict.get("cwd") or os.getcwd()),
+                            "prompt": prompt,
+                        },
+                        headers=hdrs or None,
+                        timeout_s=min(timeout, 20.0),
+                    )
+                    if sp_ok and isinstance(sp_body, dict):
+                        sid = str(sp_body.get("session_id") or sp_body.get("id") or "").strip()
+                        if sid:
+                            latency_ms = int((time.monotonic() - t0) * 1000)
+                            with self._stats_lock:
+                                self._swarm_dispatches += 1
+                            self.emit_neuron_pulse_async(
+                                "executive",
+                                "aither",
+                                0.85,
+                                f"Harness session spawned ({sid[:10]})",
+                            )
+                            return {
+                                "ok": True,
+                                "backend": "adk_harness",
+                                "endpoint": f"{self.harness_url}/sessions/{sid}",
+                                "goal": clean_goal,
+                                "session_id": sid,
+                                "response": f"Spawned adk-harness session {sid}",
+                                "latency_ms": latency_ms,
+                            }
+                    code, err = sp_code, sp_err or err
+                elif ok and isinstance(body, dict):
+                    reply = str(
+                        body.get("response")
+                        or body.get("output")
+                        or body.get("summary")
+                        or body.get("text")
+                        or ""
+                    ).strip()
+                    sid = str(body.get("session_id") or body.get("id") or "").strip()
+                    if reply or sid:
+                        latency_ms = int((time.monotonic() - t0) * 1000)
+                        with self._stats_lock:
+                            self._swarm_dispatches += 1
+                        self.emit_neuron_pulse_async(
+                            "executive",
+                            "aither",
+                            0.85,
+                            f"Harness replied ({latency_ms}ms)",
+                        )
+                        return {
+                            "ok": True,
+                            "backend": "adk_harness",
+                            "endpoint": f"{self.harness_url}/solve",
+                            "goal": clean_goal,
+                            "session_id": sid,
+                            "response": reply or f"Completed harness session {sid}",
+                            "latency_ms": latency_ms,
+                        }
+                    err = "empty harness response"
+                attempts.append({"backend": "adk_harness", "status": code, "error": err or "failed"})
+
+            elif target == "copilot_fusion" and self.fusion_url:
+                fusion_payload: Dict[str, Any] = {
+                    "task": prompt,
+                    "preset": "sovereign",  # Always $0 sovereign local multi-tier
+                    "mode": str(mode or "code_edit"),
+                    "workspace_dir": str(ctx_dict.get("cwd") or os.getcwd()),
+                    "budget_seconds": max(30.0, float(timeout)),
+                }
+                ok, code, body, err = self._http_json(
+                    "POST",
+                    f"{self.fusion_url}/v1/fusion/run",
+                    fusion_payload,
+                    headers={"X-Priority": "critical", "X-Caller-Priority": "0"},
+                    timeout_s=timeout,
+                )
+                if ok and isinstance(body, dict):
+                    reply = str(
+                        body.get("summary")
+                        or body.get("response")
+                        or body.get("result")
+                        or body.get("output")
+                        or ""
+                    ).strip()
+                    if reply or body.get("ok"):
+                        latency_ms = int((time.monotonic() - t0) * 1000)
+                        with self._stats_lock:
+                            self._swarm_dispatches += 1
+                        self.emit_neuron_pulse_async(
+                            "executive",
+                            "aither",
+                            0.9,
+                            f"Copilot Fusion replied ({latency_ms}ms)",
+                        )
+                        return {
+                            "ok": True,
+                            "backend": "copilot_fusion",
+                            "endpoint": f"{self.fusion_url}/v1/fusion/run",
+                            "preset": "sovereign",
+                            "goal": clean_goal,
+                            "response": reply or json.dumps(body)[:400],
+                            "latency_ms": latency_ms,
+                        }
+                    err = "empty fusion response"
+                attempts.append({"backend": "copilot_fusion", "status": code, "error": err or "failed"})
 
         return {
             "ok": False,
