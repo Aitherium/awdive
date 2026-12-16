@@ -14,6 +14,10 @@ CLI:
   awdive toggle                       # instant toggle HUD (or stop active run) [Ctrl+Space]
   awdive run [--sandbox] "<goal>"     # execute a live (or off-screen sandbox) desktop task
   awdive guide ["<question>"]         # Guide/Tutor mode: draw on-screen annotations only
+  awdive background ["<goal>"]        # Background mode: pointer-free AT-SPI automation
+  awdive instant "<cmd>"              # 0-ms instant command through safety gate (no LLM)
+  awdive mcp [--http] [--port 9453]   # native MCP JSON-RPC 2.0 server (stdio or Bearer HTTP)
+  awdive replay [--json] [--file P]   # render Six Clocks timing table for latest (or given) run
   awdive sandbox [probe|status|stop]  # probe or manage isolated off-screen Wayland sandboxes
   awdive bench [--live-guide]         # run reproducible AitherDesktop v1.2 benchmark suite
   awdive voice                        # open HUD and start listening via local Whisper STT
@@ -33,6 +37,7 @@ CLI:
 from __future__ import annotations
 
 import argparse
+import importlib
 import json
 import os
 import socket
@@ -51,6 +56,7 @@ from awdive.agent_engine import is_high_risk_action, probe_vision_backend
 from awdive.config import (
     HTTP_PORT,
     SOCK_PATH,
+    STATE_DIR,
     load_config,
     load_os_theme,
     save_config,
@@ -71,8 +77,19 @@ def _send_ipc(payload: Dict[str, Any], timeout: float = 2.0) -> Dict[str, Any]:
     try:
         s.connect(str(SOCK_PATH))
         s.sendall((json.dumps(payload) + "\n").encode("utf-8"))
-        data = s.recv(65536).decode("utf-8", errors="ignore").strip()
-        return json.loads(data) if data else {"ok": False, "error": "empty reply"}
+        chunks: List[bytes] = []
+        total = 0
+        max_bytes = 16 << 20
+        while total < max_bytes:
+            buf = s.recv(65536)
+            if not buf:
+                break
+            chunks.append(buf)
+            total += len(buf)
+            if b"\n" in buf:
+                break
+        data = b"".join(chunks).decode("utf-8", errors="ignore").strip()
+        return json.loads(data.splitlines()[0]) if data else {"ok": False, "error": "empty reply"}
     finally:
         s.close()
 
@@ -206,6 +223,110 @@ def run_self_test() -> int:
     return 0 if all_ok else 1
 
 
+def _load_replay_local(*, run_file: str | None = None, limit: int | None = None) -> Dict[str, Any]:
+    """Load Six Clocks telemetry JSONL directly via awdive.telemetry (with fallback)."""
+    tel_mod: Any = None
+    try:
+        tel_mod = importlib.import_module("awdive.telemetry")
+    except Exception:
+        tel_mod = None
+
+    def _read_jsonl(path: Path) -> List[Dict[str, Any]]:
+        out: List[Dict[str, Any]] = []
+        try:
+            for line in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+                s = line.strip()
+                if not s:
+                    continue
+                try:
+                    obj = json.loads(s)
+                    if isinstance(obj, dict):
+                        out.append(obj)
+                except ValueError:
+                    continue
+        except OSError:
+            return []
+        return out
+
+    run_path: Path | None = None
+    records: List[Dict[str, Any]] = []
+
+    if run_file:
+        run_path = Path(run_file).expanduser()
+        if not run_path.is_file():
+            return {"ok": False, "action": "telemetry", "error": f"run file not found: {run_path}", "records": [], "count": 0}
+        load_file_fn = getattr(tel_mod, "load_run_file", None) if tel_mod is not None else None
+        records = list(load_file_fn(run_path)) if callable(load_file_fn) else _read_jsonl(run_path)
+    else:
+        if tel_mod is not None:
+            lp_fn = getattr(tel_mod, "latest_run_path", None)
+            lr_fn = getattr(tel_mod, "load_latest_run", None)
+            if callable(lp_fn):
+                try:
+                    run_path = lp_fn()
+                except Exception:
+                    run_path = None
+            if callable(lr_fn):
+                try:
+                    records = list(lr_fn())
+                except Exception:
+                    records = []
+        else:
+            runs_dir = STATE_DIR / "runs"
+            try:
+                files = sorted(
+                    (p for p in runs_dir.glob("run-*.jsonl") if p.is_file()),
+                    key=lambda p: p.stat().st_mtime,
+                    reverse=True,
+                )
+                if files:
+                    run_path = files[0]
+                    records = _read_jsonl(run_path)
+            except OSError:
+                records = []
+
+    if limit and limit > 0:
+        records = records[-limit:]
+
+    fmt_fn = getattr(tel_mod, "format_replay_table", None) if tel_mod is not None else None
+    if callable(fmt_fn):
+        try:
+            table = str(fmt_fn(records))
+        except Exception:
+            table = ""
+    else:
+        table = ""
+    if not table:
+        if not records:
+            table = "No Six Clocks telemetry records found."
+        else:
+            rows = [
+                "| # | Turn | Command | Obs | Net | Inf | Line | Disp | App | Fb | Total (ms) |",
+                "|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|",
+            ]
+            for idx, rec in enumerate(records, start=1):
+                c = rec.get("clocks") if isinstance(rec.get("clocks"), dict) else rec
+                def _f(k: str) -> str:
+                    v = c.get(k)
+                    return "-" if v is None else f"{float(v):.1f}"
+                cmd_s = str(rec.get("command") or rec.get("action") or "-").replace("|", "\\|")[:42]
+                rows.append(
+                    f"| {idx} | {rec.get('turn', '-')} | {cmd_s} | {_f('observation')} | {_f('transport')} | "
+                    f"{_f('inference')} | {_f('line')} | {_f('dispatch')} | {_f('app_response')} | "
+                    f"{_f('feedback')} | {_f('total')} |"
+                )
+            table = "\n".join(rows)
+
+    return {
+        "ok": True,
+        "action": "telemetry",
+        "run_file": str(run_path) if run_path is not None else None,
+        "count": len(records),
+        "records": records,
+        "table": table,
+    }
+
+
 def _find_bench_script() -> Path | None:
     candidates: List[Path] = []
     env_p = os.environ.get("AWDIVE_BENCH_PATH")
@@ -290,6 +411,23 @@ def main(argv: List[str]) -> int:
     pg = sub.add_parser("guide")
     pg.add_argument("goal", nargs="*")
 
+    pbg = sub.add_parser("background")
+    pbg.add_argument("goal", nargs="*")
+
+    pi = sub.add_parser("instant")
+    pi.add_argument("--dry-run", action="store_true", help="Evaluate grammar & safety gate without executing")
+    pi.add_argument("command", nargs="+")
+
+    pmcp = sub.add_parser("mcp")
+    pmcp.add_argument("--http", action="store_true", help="Run Streamable HTTP transport (requires AWDIVE_MCP_TOKEN)")
+    pmcp.add_argument("--host", default="127.0.0.1", help="Loopback bind host for HTTP transport")
+    pmcp.add_argument("--port", type=int, default=9453, help="TCP port for Streamable HTTP transport")
+
+    prep = sub.add_parser("replay")
+    prep.add_argument("--json", dest="as_json", action="store_true", help="Print JSON payload instead of Markdown table")
+    prep.add_argument("--file", dest="run_file", default="", help="Specific run-*.jsonl file path to inspect")
+    prep.add_argument("--limit", type=int, default=0, help="Limit to the last N action records")
+
     pa = sub.add_parser("annotate")
     pa.add_argument("shapes_json")
 
@@ -302,6 +440,42 @@ def main(argv: List[str]) -> int:
     if cmd == "daemon":
         from awdive.daemon import AwdiveDaemon
         return AwdiveDaemon().run()
+
+    if cmd == "mcp":
+        from awdive.mcp_server import serve_http, serve_stdio
+        if args.http:
+            try:
+                return serve_http(host=args.host, port=int(args.port))
+            except ValueError as exc:
+                print(f"awdive mcp --http error: {exc}", file=sys.stderr)
+                return 1
+        return serve_stdio()
+
+    if cmd == "replay":
+        res: Dict[str, Any] = {}
+        if not args.run_file:
+            try:
+                tel_req: Dict[str, Any] = {"action": "telemetry"}
+                if args.limit and args.limit > 0:
+                    tel_req["limit"] = int(args.limit)
+                ipc_res = _send_ipc(tel_req, timeout=2.0)
+                if ipc_res.get("ok") and "table" in ipc_res:
+                    res = ipc_res
+            except OSError:
+                res = {}
+        if not res:
+            res = _load_replay_local(
+                run_file=args.run_file or None,
+                limit=int(args.limit) if args.limit and args.limit > 0 else None,
+            )
+        if args.as_json:
+            print(json.dumps(res, indent=2))
+        else:
+            table = str(res.get("table") or "No Six Clocks telemetry records found.")
+            if res.get("run_file"):
+                print(f"# awdive replay · {res['run_file']} ({res.get('count', 0)} records)\n")
+            print(table)
+        return 0 if res.get("ok", True) else 1
 
     if cmd == "bench":
         bench_script = _find_bench_script()
@@ -370,6 +544,16 @@ def main(argv: List[str]) -> int:
         res = _ensure_daemon_or_send(run_payload)
     elif cmd == "guide":
         res = _ensure_daemon_or_send({"action": "guide", "goal": " ".join(args.goal)})
+    elif cmd == "background":
+        res = _ensure_daemon_or_send({"action": "background", "goal": " ".join(args.goal)})
+    elif cmd == "instant":
+        inst_payload: Dict[str, Any] = {
+            "action": "instant",
+            "command": " ".join(args.command).strip(),
+        }
+        if args.dry_run:
+            inst_payload["dry_run"] = True
+        res = _ensure_daemon_or_send(inst_payload)
     elif cmd == "annotate":
         shapes = json.loads(args.shapes_json)
         if isinstance(shapes, dict):

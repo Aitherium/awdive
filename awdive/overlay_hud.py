@@ -31,6 +31,23 @@ from gi.repository import Gdk, GLib, Gtk, Gtk4LayerShell as LayerShell  # noqa: 
 
 from .config import OVERLAY_COLOR_PRESETS, hex_to_rgb01, load_os_theme
 
+HUD_MODE_CYCLE: Tuple[str, ...] = ("drive", "guide", "background")
+HUD_MODE_META: Dict[str, Tuple[str, str]] = {
+    "drive": ("⚡ Drive", "accent"),
+    "guide": ("◎ Guide", "guide"),
+    "background": ("◌ Background", "background"),
+}
+
+
+def next_hud_mode(current: Optional[str]) -> str:
+    """Cycle HUD mode cleanly: drive -> guide -> background -> drive."""
+    norm = str(current or "drive").strip().lower()
+    try:
+        idx = HUD_MODE_CYCLE.index(norm)
+    except ValueError:
+        return HUD_MODE_CYCLE[0]
+    return HUD_MODE_CYCLE[(idx + 1) % len(HUD_MODE_CYCLE)]
+
 
 def _build_hud_css(theme: Dict[str, Any]) -> bytes:
     accent = str(theme.get("accent") or "#10b981")
@@ -112,6 +129,11 @@ window, .background {{
     background: {acc_alt_soft};
     color: {accent_alt};
     border-color: {accent_alt};
+}}
+.awdive-btn.background {{
+    background: rgba(168, 85, 247, 0.20);
+    color: #c084fc;
+    border-color: rgba(192, 132, 252, 0.72);
 }}
 .awdive-btn.mic-live {{
     background: rgba(251, 113, 133, 0.25);
@@ -981,7 +1003,9 @@ class AwdiveHudWindow(Gtk.Window):
 
         self._mode_btn = Gtk.Button()
         self._mode_btn.add_css_class("awdive-btn")
-        self._mode_btn.set_tooltip_text("Switch between Drive (autonomous control) and Guide (on-screen annotations only)")
+        self._mode_btn.set_tooltip_text(
+            "Cycle mode: Drive (autonomous) → Guide (visual annotations) → Background (pointer-free AT-SPI)"
+        )
         self._mode_btn.connect("clicked", self._toggle_mode)
         row1.append(self._mode_btn)
 
@@ -1133,7 +1157,7 @@ class AwdiveHudWindow(Gtk.Window):
         self._refresh_labels()
 
     def _toggle_mode(self, *_args: Any) -> None:
-        nxt = "guide" if self._cfg.get("mode", "drive") == "drive" else "drive"
+        nxt = next_hud_mode(self._cfg.get("mode", "drive"))
         self._set_opt("mode", nxt)
 
     def _toggle_tier(self, *_args: Any) -> None:
@@ -1185,15 +1209,13 @@ class AwdiveHudWindow(Gtk.Window):
         brand = str(self._theme.get("kicker_brand") or "AITHEROS")
         self._brand_lbl.set_text(f"{glyph} {brand} · AWDIVE")
 
-        mode = str(self._cfg.get("mode") or "drive")
+        mode = str(self._cfg.get("mode") or "drive").strip().lower()
         self._mode_btn.remove_css_class("accent")
         self._mode_btn.remove_css_class("guide")
-        if mode == "guide":
-            self._mode_btn.set_label("◎ Guide")
-            self._mode_btn.add_css_class("guide")
-        else:
-            self._mode_btn.set_label("⚡ Drive")
-            self._mode_btn.add_css_class("accent")
+        self._mode_btn.remove_css_class("background")
+        lbl, css_cls = HUD_MODE_META.get(mode, HUD_MODE_META["drive"])
+        self._mode_btn.set_label(lbl)
+        self._mode_btn.add_css_class(css_cls)
 
         tier = str(self._cfg.get("speed_tier") or "fastest")
         self._tier_btn.set_label("Fastest" if tier == "fastest" else "Balanced")
@@ -1216,6 +1238,8 @@ class AwdiveHudWindow(Gtk.Window):
             self._syncing_ui = False
 
         hint_parts: List[str] = []
+        if mode == "background":
+            hint_parts.append("Background (pointer-free AT-SPI)")
         if scope:
             hint_parts.append(f"Scope: {scope[:18]}")
         if not privacy_on:

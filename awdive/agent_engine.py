@@ -1,16 +1,25 @@
 """Real-time multimodal Vision-Action Engine for awdive (sovereign OpenAI Skydive counterpart).
 
+MIT License Attribution:
+  StreamGuard deduplication/divergence guard, incremental LineActionParser, Six Clocks
+  telemetry wiring, instant command fast-path, and 3-tier safety gate integration are
+  adapted from ideas in walidboulanouar/freefall (MIT License: `stream_guard.py`,
+  `commands.py`, `clock.py`, `instant.py`, `safety/gate.py`), implemented cleanly on
+  awdive's zero-dependency Python stack.
+
 Supports:
   - Auto-discovery of fastest live vision endpoint across awnix / AitherOS / AitherMesh
-  - Continuous screen-stream vision loop with multi-action micro-batching (Fastest vs Balanced tier)
-  - Drive Mode (autonomous click/type/scroll/drag/hotkey) & Guide Mode (on-screen visual annotations only)
+  - Continuous screen-stream vision loop with multi-action micro-batching & SSE line streaming
+  - Drive Mode, Guide Mode (visual annotations only), and pointer-free AT-SPI Background Mode
+  - 0-ms Instant Command Grammar fast-path & 3-tier Hard-Deny Safety Gate
+  - Six Clocks per-action JSONL telemetry & replay
   - Mid-stream asynchronous user interruption & live steering
   - Physical-mouse takeover pause & double-Escape instant abort
-  - High-impact safety guardrails (auto-pause + countdown confirmation before destructive/send actions)
 """
 from __future__ import annotations
 
 import base64
+import importlib
 import io
 import json
 import os
@@ -23,12 +32,64 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
 
 from . import dom_bridge
+from . import telemetry
 from .config import load_config
 from .screen_stream import LiveScreenStream, ScreenFrame
 from .wayland_input import WaylandVirtualInput, hypr_env, hyprctl
+
+
+def _load_optional_module(name: str) -> Any:
+    """Duck-typed optional sibling module loader (avoids merge/import races)."""
+    pkg = __package__ or "awdive"
+    try:
+        return importlib.import_module(f".{name}", package=pkg)
+    except Exception:
+        try:
+            return importlib.import_module(f"awdive.{name}")
+        except Exception:
+            return None
+
+
+instant_grammar: Any = _load_optional_module("instant_grammar")
+safety_gate: Any = _load_optional_module("safety_gate")
+atspi_tree: Any = _load_optional_module("atspi_tree")
+
+
+def _get_instant_grammar() -> Any:
+    global instant_grammar
+    if instant_grammar is None:
+        instant_grammar = _load_optional_module("instant_grammar")
+    return instant_grammar
+
+
+def _get_safety_gate() -> Any:
+    global safety_gate
+    if safety_gate is None:
+        safety_gate = _load_optional_module("safety_gate")
+    return safety_gate
+
+
+def _get_atspi_tree() -> Any:
+    global atspi_tree
+    if atspi_tree is None:
+        atspi_tree = _load_optional_module("atspi_tree")
+    return atspi_tree
+
+
+_INLINE_HARD_DENY_RE = re.compile(
+    r"(?:"
+    r"\brm\s+-[a-z]*r[a-z]*f|\brm\s+-[a-z]*f[a-z]*r|"
+    r"\bsudo\b|\bmkfs\b|\bdd\s+if=|:\(\)\s*\{|"
+    r"\bchmod\s+-R\s+777\s+/|"
+    r"\b(?:curl|wget)\b[^\r\n]*?\|\s*(?:env\s+|sudo\s+|xargs\s+)?(?:/[^\s]*/)?(?:ba|z|da|k)?sh\b|"
+    r"\b(?:ba|z|da|k)?sh\b[^\r\n]*?(?:<\(|\$\()[^)]*?\b(?:curl|wget)\b|"
+    r"\b(?:eval|source)\b[^\r\n]*?\$\([^)]*?\b(?:curl|wget)\b"
+    r")",
+    re.I,
+)
 
 HIGH_RISK_PATTERNS = re.compile(
     r"\b("
@@ -218,7 +279,11 @@ def format_atspi_elements(elements: Any, *, max_items: int = 40) -> List[str]:
             continue
         role = re.sub(r"\s+", "-", str(el.get("role") or "widget").strip().lower())[:24] or "widget"
         name = re.sub(r"\s+", " ", str(el.get("name") or "").strip()).replace('"', "'")[:36]
-        entry = f'[{role}] "{name}"@({x},{y},{w},{h})'
+        raw_id = el.get("id")
+        if isinstance(raw_id, int) and not isinstance(raw_id, bool) and raw_id > 0:
+            entry = f'#{raw_id} [{role}] "{name}"@({x},{y},{w},{h})'
+        else:
+            entry = f'[{role}] "{name}"@({x},{y},{w},{h})'
         if entry in seen:
             continue
         seen.add(entry)
@@ -759,9 +824,632 @@ KNOWN_ACTION_TYPES = frozenset({
     "open_app",
     "workspace",
     "wait",
+    "say",
     "done",
     "confirm",
+    "el_press",
+    "el_type",
+    "el_focus",
 })
+
+GUIDE_ALLOWED_ACTIONS = frozenset({"annotate", "clear_annotations", "wait", "say", "done"})
+BACKGROUND_ALLOWED_ACTIONS = frozenset({
+    "el_press",
+    "el_type",
+    "el_focus",
+    "annotate",
+    "clear_annotations",
+    "wait",
+    "say",
+    "done",
+})
+
+STREAM_GUARD_MAX_PENDING = 256
+
+
+class StreamDelta(str):
+    """Streamed text delta carrying its character offset and retry attempt index."""
+
+    offset: int
+    attempt: int
+
+    def __new__(cls, text: str, offset: int = 0, attempt: int = 0) -> "StreamDelta":
+        obj = super().__new__(cls, str(text))
+        obj.offset = int(offset)
+        obj.attempt = int(attempt)
+        return obj
+
+
+class StreamGuard:
+    """Guarantees every streamed command line is passed to the parser in order and once.
+
+    Handles:
+      - Exact chunk deduplication (same offset, same text -> dropped)
+      - Out-of-order chunk buffering & contiguous draining once gaps fill
+      - Retry attempt restarts (`attempt > current`): emits only suffix past `self.text`
+      - Divergence halt: if a retried stream contradicts already-emitted text (or an
+        overlapping chunk carries conflicting text), sets `self.diverged` and halts emission.
+    Plain `str` deltas (without offset/attempt) pass through unchanged.
+    """
+
+    def __init__(self, *, max_pending: int = STREAM_GUARD_MAX_PENDING) -> None:
+        self.text: str = ""
+        self.attempt: int = 0
+        self._got: str = ""
+        self._pending: Dict[int, str] = {}
+        self._max_pending: int = max(8, int(max_pending))
+        self.repeats: int = 0
+        self.reordered: int = 0
+        self.restarts: int = 0
+        self.diverged: Optional[str] = None
+
+    @property
+    def missing(self) -> int:
+        """Number of out-of-order chunks still waiting for an earlier gap."""
+        return len(self._pending)
+
+    def feed(self, chunk: Any) -> str:
+        """Feed a `StreamDelta` or plain `str` chunk; return only newly contiguous safe text."""
+        if self.diverged is not None:
+            return ""
+        if not isinstance(chunk, StreamDelta):
+            self._got += str(chunk)
+            return self._emit()
+
+        if chunk.attempt < self.attempt:
+            self.repeats += 1
+            return ""
+        if chunk.attempt > self.attempt:
+            self.attempt = chunk.attempt
+            self.restarts += 1
+            self._got = ""
+            self._pending.clear()
+
+        o = chunk.offset
+        s = str(chunk)
+        if o < 0:
+            return self._stop("chunk with negative offset")
+        if not s:
+            return ""
+
+        end = o + len(s)
+        have = len(self._got)
+        if end <= have:
+            if self._got[o:end] != s:
+                return self._stop("conflicting text for already-received offset")
+            self.repeats += 1
+            return ""
+        if o > have:
+            existing = self._pending.get(o)
+            if existing is not None:
+                if existing != s:
+                    return self._stop("conflicting pending chunk at same offset")
+                self.repeats += 1
+                return ""
+            if len(self._pending) >= self._max_pending:
+                return self._stop("too many out-of-order chunks pending")
+            self._pending[o] = s
+            self.reordered += 1
+            return ""
+        if self._got[o:] != s[: have - o]:
+            return self._stop("conflicting overlapping chunk text")
+        self._got += s[have - o :]
+        self._drain()
+        return self._emit()
+
+    def _drain(self) -> None:
+        while self._pending:
+            have = len(self._got)
+            ready = [o for o in self._pending if o <= have]
+            if not ready:
+                return
+            for o in sorted(ready):
+                s = self._pending.pop(o)
+                cur = len(self._got)
+                if o + len(s) <= cur:
+                    if self._got[o : o + len(s)] != s:
+                        self._stop("conflicting pending chunk text during drain")
+                        return
+                    continue
+                if self._got[o:] != s[: cur - o]:
+                    self._stop("conflicting overlapping pending chunk during drain")
+                    return
+                self._got += s[cur - o :]
+
+    def _emit(self) -> str:
+        if self.diverged is not None:
+            return ""
+        n = len(self.text)
+        if len(self._got) <= n:
+            if self.text[: len(self._got)] != self._got:
+                return self._stop("retried stream diverged from already-executed lines")
+            return ""
+        if self._got[:n] != self.text:
+            return self._stop("retried stream diverged from already-executed lines")
+        new_text = self._got[n:]
+        self.text = self._got
+        return new_text
+
+    def _stop(self, reason: str) -> str:
+        self.diverged = reason
+        self._pending.clear()
+        return ""
+
+
+_LINE_PREFIX_RE = re.compile(r"^\s*(?:[-*•>]+\s*|\d+[.)]\s+|`+)?")
+_LINE_NUM_PAT = r"-?\d+(?:\.\d+)?"
+_LINE_SMART_QUOTES = str.maketrans({"“": '"', "”": '"', "„": '"', "‘": "'", "’": "'"})
+_LINE_ELEMENT_RE = re.compile(r"^#(\d{1,6})\b(.*)$", re.S)
+_LINE_MAX_ELEMENT_ID = 100_000
+_LINE_MAX_TYPE_CHARS = 2_000
+_LINE_MAX_WAIT_MS = 10_000
+_LINE_VERB_ALIASES: Dict[str, str] = {
+    "doubleclick": "double",
+    "double_click": "double",
+    "dblclick": "double",
+    "rightclick": "click",
+    "right_click": "click",
+    "mouse_move": "move",
+    "hover": "move",
+    "key": "press",
+    "hotkey": "press",
+    "keypress": "press",
+    "sleep": "wait",
+    "finish": "done",
+    "write": "type",
+}
+_LINE_VERBS = frozenset({
+    "click",
+    "double",
+    "press",
+    "type",
+    "focus",
+    "scroll",
+    "move",
+    "drag",
+    "open",
+    "circle",
+    "arrow",
+    "box",
+    "clear",
+    "wait",
+    "say",
+    "done",
+})
+
+
+def _line_unquote(text: str) -> str:
+    s = text.strip()
+    if len(s) >= 2 and s[0] == s[-1] and s[0] in "\"'":
+        s = s[1:-1]
+        out: List[str] = []
+        i = 0
+        while i < len(s):
+            ch = s[i]
+            if ch == "\\" and i + 1 < len(s):
+                nxt = s[i + 1]
+                out.append({"n": "\n", "t": "\t", '"': '"', "'": "'", "\\": "\\"}.get(nxt, "\\" + nxt))
+                i += 2
+                continue
+            out.append(ch)
+            i += 1
+        return "".join(out)
+    return s
+
+
+def _line_unterminated_quote(text: str) -> bool:
+    s = text.strip()
+    if not s or s[0] not in "\"'":
+        return False
+    i = 1
+    while i < len(s):
+        if s[i] == "\\":
+            i += 2
+            continue
+        if s[i] == s[0]:
+            return False
+        i += 1
+    return True
+
+
+def _line_clean(line: str) -> str:
+    s = line.translate(_LINE_SMART_QUOTES).strip()
+    s = _LINE_PREFIX_RE.sub("", s, count=1)
+    s = s.rstrip("`").strip()
+    s = re.sub(r"^([A-Za-z_]+)\((.*)\)\s*;?$", r"\1 \2", s)
+    return s
+
+
+def _line_parse_nums(tokens: Sequence[str], n: int) -> Optional[List[int]]:
+    if len(tokens) < n:
+        return None
+    out: List[int] = []
+    for t in tokens[:n]:
+        if not re.fullmatch(_LINE_NUM_PAT, t):
+            return None
+        val = float(t)
+        if not -(2**31) <= val <= 2**31 - 1:
+            return None
+        out.append(int(round(val)))
+    return out
+
+
+def _line_parse_optional_label(tail: str) -> Optional[str]:
+    t = tail.strip()
+    if t.startswith(":"):
+        t = t[1:].strip()
+    if not t:
+        return ""
+    if _line_unterminated_quote(t):
+        return None
+    if len(t) >= 2 and t[0] in "\"'" and t[-1] == t[0]:
+        return _line_unquote(t)[:120]
+    return t[:120]
+
+
+def _build_element_map(elements: Any) -> Optional[Dict[int, Dict[str, Any]]]:
+    if elements is None:
+        return None
+    if isinstance(elements, dict):
+        out: Dict[int, Dict[str, Any]] = {}
+        for k, v in elements.items():
+            if isinstance(v, dict):
+                try:
+                    out[int(k)] = v
+                except (TypeError, ValueError):
+                    continue
+        return out
+    if isinstance(elements, (list, tuple)):
+        out = {}
+        for idx, item in enumerate(elements, start=1):
+            if not isinstance(item, dict):
+                continue
+            raw_id = item.get("id")
+            el_id = int(raw_id) if isinstance(raw_id, int) and not isinstance(raw_id, bool) and raw_id > 0 else idx
+            out[el_id] = item
+        return out
+    return None
+
+
+def parse_action_line(
+    line: str,
+    *,
+    width: Optional[int] = None,
+    height: Optional[int] = None,
+    normalize_to_1000: bool = False,
+    elements: Any = None,
+    strict_elements: bool = False,
+) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """Parse a single streaming line command into a normalized awdive action dict.
+
+    Returns `(action_dict, error_reason)`:
+      - `(dict, None)` for a valid command
+      - `(None, None)` for blank lines, comments, or non-command prose
+      - `(None, "reason")` for a malformed/out-of-bounds command
+    """
+    s = _line_clean(line)
+    if not s or s.startswith("#") or s.startswith("//"):
+        return (None, None)
+
+    m = re.match(r"([A-Za-z_]+)\b(.*)$", s)
+    if not m:
+        return (None, None)
+    verb_word = m.group(1)
+    verb_raw = verb_word.lower()
+    rest = m.group(2).strip()
+    verb = _LINE_VERB_ALIASES.get(verb_raw, verb_raw)
+    if verb not in _LINE_VERBS:
+        return (None, None)
+
+    elem_map = _build_element_map(elements)
+
+    def _in_bounds(x: int, y: int) -> bool:
+        if width is None or height is None:
+            return x >= 0 and y >= 0
+        return 0 <= x <= width and 0 <= y <= height
+
+    def _scale_xy(x: int, y: int) -> Tuple[int, int]:
+        if normalize_to_1000 and width and height and width > 0 and height > 0:
+            nx = max(0, min(1000, int(round(x * 1000.0 / width))))
+            ny = max(0, min(1000, int(round(y * 1000.0 / height))))
+            return (nx, ny)
+        return (x, y)
+
+    # AT-SPI element commands: `press #N`, `click #N`, `type #N "text"`, `focus #N`
+    if verb == "focus" or (verb in ("press", "click", "type") and rest.startswith("#")):
+        em = _LINE_ELEMENT_RE.match(rest)
+        if not em:
+            if verb_word[0].isupper():
+                return (None, None)
+            return (None, f"{verb} needs #N element id")
+        el_id = int(em.group(1))
+        tail = em.group(2).strip()
+        if not (1 <= el_id <= _LINE_MAX_ELEMENT_ID):
+            return (None, f"invalid element id #{el_id}")
+        el_meta: Optional[Dict[str, Any]] = None
+        if elem_map is not None:
+            el_meta = elem_map.get(el_id)
+            if el_meta is None and strict_elements:
+                return (None, f"element #{el_id} not in table")
+        elif strict_elements:
+            return (None, "no element table available")
+
+        if verb == "focus":
+            if tail:
+                return (None, "focus #N takes no extra arguments")
+            act: Dict[str, Any] = {"type": "el_focus", "el": el_id, "_raw": s}
+        elif verb in ("press", "click"):
+            if tail or verb_raw in ("rightclick", "right_click"):
+                return (None, "press #N takes no options")
+            act = {"type": "el_press", "el": el_id, "_raw": s}
+        else:
+            if tail.startswith(":"):
+                tail = tail[1:].strip()
+            if _line_unterminated_quote(tail):
+                return (None, "unterminated quoted string")
+            if not (len(tail) >= 2 and tail[0] in "\"'" and tail[-1] == tail[0]):
+                return (None, 'type #N needs quoted text: type #N "text"')
+            txt = _line_unquote(tail)
+            if not txt:
+                return (None, "type #N needs non-empty text")
+            if len(txt) > _LINE_MAX_TYPE_CHARS:
+                return (None, f"type text exceeds {_LINE_MAX_TYPE_CHARS} chars")
+            act = {"type": "el_type", "el": el_id, "text": txt, "_raw": s}
+        if el_meta is not None:
+            act["element"] = el_meta
+        return (act, None)
+
+    if verb == "clear":
+        return ({"type": "clear_annotations", "_raw": s}, None)
+
+    # String-argument verbs: type, open, say, done
+    if verb in ("type", "open", "say", "done"):
+        quoted = len(rest) >= 2 and rest[0] in "\"'" and rest[-1] == rest[0]
+        if not quoted and verb_word[0].isupper():
+            return (None, None)
+        if rest.startswith(":"):
+            rest = rest[1:].strip()
+        if _line_unterminated_quote(rest):
+            return (None, "unterminated quoted string")
+        text = _line_unquote(rest)
+        if verb == "type":
+            if not text:
+                return (None, "type needs text")
+            if len(text) > _LINE_MAX_TYPE_CHARS:
+                return (None, f"type text exceeds {_LINE_MAX_TYPE_CHARS} chars")
+            return ({"type": "type", "text": text, "submit": False, "_raw": s}, None)
+        if verb == "open":
+            if not text.strip():
+                return (None, "open needs an application name")
+            return ({"type": "open_app", "command": text.strip(), "_raw": s}, None)
+        if verb == "say":
+            return ({"type": "say", "text": text, "_raw": s}, None)
+        return ({"type": "done", "summary": text or "Done", "_raw": s}, None)
+
+    # Drawing verbs with optional trailing quoted label: circle, arrow, box
+    if verb == "circle":
+        cm = re.match(rf"^({_LINE_NUM_PAT})[\s,]+({_LINE_NUM_PAT})[\s,]+({_LINE_NUM_PAT})(.*)$", rest, re.S)
+        if not cm:
+            return (None, None) if verb_word[0].isupper() else (None, "circle needs X Y R [\"label\"]")
+        vals = _line_parse_nums([cm.group(1), cm.group(2), cm.group(3)], 3)
+        if vals is None or vals[2] <= 0:
+            return (None, "circle needs valid X Y and positive R")
+        if not _in_bounds(vals[0], vals[1]):
+            return (None, "circle center outside bounds")
+        lbl = _line_parse_optional_label(cm.group(4))
+        if lbl is None:
+            return (None, "invalid circle label")
+        cx, cy = _scale_xy(vals[0], vals[1])
+        return (
+            {
+                "type": "annotate",
+                "shapes": [{"kind": "circle", "x": cx, "y": cy, "r": vals[2], "label": lbl, "color": "#10b981"}],
+                "_raw": s,
+            },
+            None,
+        )
+
+    if verb == "arrow":
+        am = re.match(
+            rf"^({_LINE_NUM_PAT})[\s,]+({_LINE_NUM_PAT})[\s,]+({_LINE_NUM_PAT})[\s,]+({_LINE_NUM_PAT})(.*)$",
+            rest,
+            re.S,
+        )
+        if not am:
+            return (None, None) if verb_word[0].isupper() else (None, "arrow needs X1 Y1 X2 Y2 [\"label\"]")
+        vals = _line_parse_nums([am.group(1), am.group(2), am.group(3), am.group(4)], 4)
+        if vals is None:
+            return (None, "arrow needs numeric X1 Y1 X2 Y2")
+        if not (_in_bounds(vals[0], vals[1]) and _in_bounds(vals[2], vals[3])):
+            return (None, "arrow point outside bounds")
+        lbl = _line_parse_optional_label(am.group(5))
+        if lbl is None:
+            return (None, "invalid arrow label")
+        x1, y1 = _scale_xy(vals[0], vals[1])
+        x2, y2 = _scale_xy(vals[2], vals[3])
+        return (
+            {
+                "type": "annotate",
+                "shapes": [{"kind": "arrow", "x": x1, "y": y1, "x2": x2, "y2": y2, "label": lbl, "color": "#10b981"}],
+                "_raw": s,
+            },
+            None,
+        )
+
+    if verb == "box":
+        bm = re.match(
+            rf"^({_LINE_NUM_PAT})[\s,]+({_LINE_NUM_PAT})[\s,]+({_LINE_NUM_PAT})[\s,]+({_LINE_NUM_PAT})(.*)$",
+            rest,
+            re.S,
+        )
+        if not bm:
+            return (None, None) if verb_word[0].isupper() else (None, "box needs X Y W H [\"label\"]")
+        vals = _line_parse_nums([bm.group(1), bm.group(2), bm.group(3), bm.group(4)], 4)
+        if vals is None or vals[2] <= 0 or vals[3] <= 0:
+            return (None, "box needs positive W H")
+        if not _in_bounds(vals[0], vals[1]):
+            return (None, "box origin outside bounds")
+        lbl = _line_parse_optional_label(bm.group(5))
+        if lbl is None:
+            return (None, "invalid box label")
+        bx, by = _scale_xy(vals[0], vals[1])
+        bw = max(1, int(round(vals[2] * 1000.0 / width))) if (normalize_to_1000 and width) else vals[2]
+        bh = max(1, int(round(vals[3] * 1000.0 / height))) if (normalize_to_1000 and height) else vals[3]
+        return (
+            {
+                "type": "annotate",
+                "shapes": [{"kind": "box", "x": bx, "y": by, "w": bw, "h": bh, "label": lbl, "color": "#10b981"}],
+                "_raw": s,
+            },
+            None,
+        )
+
+    tokens = [t for t in re.split(r"[\s,]+", rest) if t]
+
+    if verb == "click":
+        xy = _line_parse_nums(tokens, 2)
+        if xy is None:
+            return (None, "click needs X Y") if (tokens and re.match(_LINE_NUM_PAT, tokens[0])) else (None, None)
+        if not _in_bounds(xy[0], xy[1]):
+            return (None, f"click {xy[0]},{xy[1]} outside bounds")
+        button = "right" if verb_raw in ("rightclick", "right_click") else "left"
+        clicks = 1
+        for tok in tokens[2:]:
+            tl = tok.lower()
+            if tl in ("left", "right", "middle"):
+                button = tl
+            elif re.fullmatch(r"x[1-3]", tl):
+                clicks = int(tl[1:])
+            else:
+                return (None, f"unknown click option {tok!r}")
+        cx, cy = _scale_xy(xy[0], xy[1])
+        return ({"type": "click", "x": cx, "y": cy, "button": button, "clicks": clicks, "_raw": s}, None)
+
+    if verb == "double":
+        xy = _line_parse_nums(tokens, 2)
+        if xy is None:
+            return (None, "double needs X Y") if (tokens and re.match(_LINE_NUM_PAT, tokens[0])) else (None, None)
+        if not _in_bounds(xy[0], xy[1]):
+            return (None, f"double {xy[0]},{xy[1]} outside bounds")
+        cx, cy = _scale_xy(xy[0], xy[1])
+        return ({"type": "click", "x": cx, "y": cy, "button": "left", "clicks": 2, "_raw": s}, None)
+
+    if verb == "move":
+        xy = _line_parse_nums(tokens, 2)
+        if xy is None:
+            return (None, "move needs X Y") if (tokens and re.match(_LINE_NUM_PAT, tokens[0])) else (None, None)
+        if not _in_bounds(xy[0], xy[1]):
+            return (None, f"move {xy[0]},{xy[1]} outside bounds")
+        cx, cy = _scale_xy(xy[0], xy[1])
+        return ({"type": "move", "x": cx, "y": cy, "_raw": s}, None)
+
+    if verb == "drag":
+        vals = _line_parse_nums(tokens, 4)
+        if vals is None:
+            return (None, "drag needs X1 Y1 X2 Y2")
+        if not (_in_bounds(vals[0], vals[1]) and _in_bounds(vals[2], vals[3])):
+            return (None, "drag point outside bounds")
+        x1, y1 = _scale_xy(vals[0], vals[1])
+        x2, y2 = _scale_xy(vals[2], vals[3])
+        return ({"type": "drag", "x1": x1, "y1": y1, "x2": x2, "y2": y2, "_raw": s}, None)
+
+    if verb == "scroll":
+        vals = _line_parse_nums(tokens, 4)
+        if vals is None:
+            return (None, "scroll needs X Y DX DY")
+        if not _in_bounds(vals[0], vals[1]):
+            return (None, "scroll point outside bounds")
+        cx, cy = _scale_xy(vals[0], vals[1])
+        return ({"type": "scroll", "x": cx, "y": cy, "dx": vals[2], "dy": vals[3], "_raw": s}, None)
+
+    if verb == "press":
+        if not tokens:
+            return (None, "press needs KEY[+KEY]")
+        combo = rest.replace(" ", "") if "+" in rest else tokens[0]
+        if not re.fullmatch(r"[A-Za-z0-9_+=-]+", combo):
+            return (None, f"invalid key combo {rest!r}")
+        return ({"type": "key", "keys": combo, "_raw": s}, None)
+
+    if verb == "wait":
+        vals = _line_parse_nums(tokens, 1)
+        if vals is None:
+            return (None, "wait needs MS")
+        if not (0 <= vals[0] <= _LINE_MAX_WAIT_MS):
+            return (None, f"wait must be 0-{_LINE_MAX_WAIT_MS} ms")
+        return ({"type": "wait", "ms": vals[0], "_raw": s}, None)
+
+    return (None, None)
+
+
+class LineActionParser:
+    """Incremental streaming line-command parser: yields action dicts the moment `\\n` arrives."""
+
+    def __init__(
+        self,
+        *,
+        width: Optional[int] = None,
+        height: Optional[int] = None,
+        normalize_to_1000: bool = False,
+        elements: Any = None,
+        strict_elements: bool = False,
+    ) -> None:
+        self.width = width
+        self.height = height
+        self.normalize_to_1000 = bool(normalize_to_1000)
+        self.elements = elements
+        self.strict_elements = bool(strict_elements)
+        self.buffer: str = ""
+        self.count: int = 0
+        self.in_fence: bool = False
+        self.prose: List[str] = []
+        self.rejected: List[Tuple[str, str]] = []
+
+    def feed(self, chunk: str) -> List[Dict[str, Any]]:
+        """Append streamed text and immediately return all actions completed by `\\n`."""
+        if not chunk:
+            return []
+        self.buffer += str(chunk)
+        out: List[Dict[str, Any]] = []
+        while "\n" in self.buffer:
+            line, self.buffer = self.buffer.split("\n", 1)
+            act = self._process_line(line)
+            if act is not None:
+                out.append(act)
+        return out
+
+    def flush(self) -> List[Dict[str, Any]]:
+        """Parse any trailing buffered text at end of stream."""
+        line, self.buffer = self.buffer, ""
+        if not line.strip():
+            return []
+        act = self._process_line(line)
+        return [act] if act is not None else []
+
+    def _process_line(self, line: str) -> Optional[Dict[str, Any]]:
+        stripped = line.strip()
+        if stripped.startswith("```"):
+            self.in_fence = not self.in_fence
+            rest = stripped.lstrip("`").strip()
+            if not rest or (re.fullmatch(r"[A-Za-z0-9_-]+", rest) and rest.lower() not in _LINE_VERBS):
+                return None
+            line = rest
+        act, err = parse_action_line(
+            line,
+            width=self.width,
+            height=self.height,
+            normalize_to_1000=self.normalize_to_1000,
+            elements=self.elements,
+            strict_elements=self.strict_elements,
+        )
+        if err is not None:
+            self.rejected.append((stripped, err))
+            return None
+        if act is None:
+            if stripped:
+                self.prose.append(stripped)
+            return None
+        self.count += 1
+        return act
 
 
 def _normalize_action(act: Dict[str, Any]) -> Dict[str, Any]:
@@ -900,6 +1588,32 @@ class AwdiveEngine:
         self._lane_ema_ms: Dict[Tuple[str, str], float] = {}
         self._lane_cooldown_until: Dict[Tuple[str, str], float] = {}
         self._unchanged_skips: int = 0
+        # v2.1 Six Clocks telemetry, instant scroll repeat memory, and streaming timing marks
+        self._telemetry = telemetry.TelemetryLogger(
+            runs_dir=self.cfg.get("telemetry_dir"),
+            mode=self._mode,
+        )
+        self._last_scroll: Optional[Tuple[float, float]] = None
+        self._last_call_marks: Dict[str, Optional[float]] = {}
+        self._action_index: int = 0
+        self._last_action_timing: Optional[telemetry.ActionTiming] = None
+
+    def get_last_telemetry(self) -> Dict[str, Any]:
+        """Return Six Clocks telemetry records and formatted replay table for the current or latest run."""
+        snap = self._telemetry.summary()
+        if snap["count"] == 0:
+            disk_records = telemetry.load_latest_run(self._telemetry.runs_dir)
+            if disk_records:
+                latest_path = telemetry.latest_run_path(self._telemetry.runs_dir)
+                snap = {
+                    "path": str(latest_path) if latest_path else snap["path"],
+                    "mode": str(disk_records[-1].get("mode") or self._mode),
+                    "goal": str(disk_records[-1].get("goal") or self._goal),
+                    "count": len(disk_records),
+                    "records": disk_records,
+                    "table": telemetry.format_replay_table(disk_records),
+                }
+        return snap
 
     def _handle_cursor_step(self, x: int, y: int) -> None:
         if self.on_cursor:
@@ -1187,7 +1901,7 @@ class AwdiveEngine:
 
         with self._lock:
             prev_mode = self._mode
-            if mode in ("drive", "guide"):
+            if mode in ("drive", "guide", "background", "dry-run"):
                 self._mode = mode
             mode_changed = self._mode != prev_mode
             self._last_partial_transcript = ""
@@ -1223,6 +1937,9 @@ class AwdiveEngine:
             self._session_turns.clear()
             self._session_sys_prompt = ""
             self._unchanged_skips = 0
+            self._action_index = 0
+            self._last_action_timing = None
+            self._telemetry.start_run(goal=clean, mode=self._mode, run_id=run_id)
             self._phase = "seeing"
             self._status_text = f"Seeing screen for: {clean[:58]}"
             self.stream.start()
@@ -1289,19 +2006,29 @@ class AwdiveEngine:
         mode = mode_override or self._mode
         fastest = str(self.cfg.get("speed_tier") or "fastest").strip().lower() == "fastest"
         if fastest:
-            mode_line = (
-                'MODE=GUIDE: NEVER emit click/drag/type/key/scroll/open_app; ONLY emit {"type":"annotate",...} + {"type":"done","summary":"..."}.'
-                if mode == "guide"
-                else "MODE=DRIVE: Batch 2-4 deterministic actions (e.g. annotate->click->type->key). Always annotate click targets."
-            )
+            if mode == "guide":
+                mode_line = (
+                    'MODE=GUIDE: NEVER emit click/drag/type/key/scroll/open_app; ONLY emit {"type":"annotate",...} + {"type":"done","summary":"..."}.'
+                )
+            elif mode == "background":
+                mode_line = (
+                    'MODE=BACKGROUND (POINTER-FREE): NEVER emit raw click/move/drag/scroll/type/key; '
+                    'ONLY emit AT-SPI element actions {"type":"el_press","el":N}, {"type":"el_type","el":N,"text":"..."}, '
+                    '{"type":"el_focus","el":N}, {"type":"annotate",...}, {"type":"wait",...}, or {"type":"done","summary":"..."}.'
+                )
+            else:
+                mode_line = (
+                    "MODE=DRIVE: Batch 2-4 deterministic actions (e.g. annotate->click->type->key). Always annotate click targets."
+                )
             return (
                 "awdive real-time Wayland/Hyprland computer-use agent. Coords are 0..1000 (0,0 top-left; 1000,1000 bottom-right).\n"
                 f"{mode_line}\n"
-                'AT-SPI widgets & browser DOM elements are `[role] "name"@(x,y,w,h)` in 0..1000; prefer deterministic center `(x+w/2,y+h/2)` alongside pixels/OCR.\n'
+                'AT-SPI widgets & browser DOM elements are `[role] "name"@(x,y,w,h)` (with optional `#N` ID) in 0..1000; prefer deterministic center `(x+w/2,y+h/2)` alongside pixels/OCR.\n'
                 'Reply ONLY with one JSON object (no markdown): {"thought":"1-line","speak":"<=12 words or empty","actions":[...]}\n'
                 'Each action object MUST include "type": '
                 '{"type":"annotate","shapes":[{"kind":"circle|box|arrow|text","x":0,"y":0,"w":0,"h":0,"x2":0,"y2":0,"r":26,"label":"","color":"#10b981"}]} | '
                 '{"type":"click","x":0,"y":0,"button":"left","clicks":1,"label":"","high_risk":false} | '
+                '{"type":"el_press","el":1} | {"type":"el_type","el":1,"text":""} | {"type":"el_focus","el":1} | '
                 '{"type":"move","x":0,"y":0} | {"type":"drag","x1":0,"y1":0,"x2":0,"y2":0} | '
                 '{"type":"scroll","x":0,"y":0,"dy":3} | {"type":"type","text":"","submit":false} | '
                 '{"type":"key","keys":"Return|Escape|Ctrl+l"} | {"type":"open_app","command":""} | '
@@ -1309,18 +2036,25 @@ class AwdiveEngine:
                 'Rules: high_risk=true for delete/send/pay/destructive; ignore top-center awdive HUD pill; end with {"type":"done","summary":"..."}.'
             )
 
-        guide_clause = (
-            "MODE = GUIDE (TUTOR ONLY): NEVER emit click/drag/type/key/scroll/open_app actions. "
-            "ONLY emit 'annotate' shapes (circle, box, arrow, text) to visually highlight UI elements on screen "
-            "and 'done' with a helpful spoken/written guide explaining where the user should click."
-            if mode == "guide"
-            else (
+        if mode == "guide":
+            guide_clause = (
+                "MODE = GUIDE (TUTOR ONLY): NEVER emit click/drag/type/key/scroll/open_app actions. "
+                "ONLY emit 'annotate' shapes (circle, box, arrow, text) to visually highlight UI elements on screen "
+                "and 'done' with a helpful spoken/written guide explaining where the user should click."
+            )
+        elif mode == "background":
+            guide_clause = (
+                "MODE = BACKGROUND (POINTER-FREE AT-SPI): NEVER emit raw mouse/keyboard actions (click, move, drag, scroll, type, key, open_app). "
+                "ONLY act via AT-SPI element IDs (`el_press`, `el_type`, `el_focus` with `el: N`), `annotate`, `wait`, and `done` "
+                "so the user's pointer and keyboard are never interrupted."
+            )
+        else:
+            guide_clause = (
                 "MODE = DRIVE (LIVE COMPUTER USE): Execute the user's goal directly and rapidly using actions. "
                 "You may batch 2-4 deterministic sequential actions in one turn (for example: annotate -> click -> type -> key Return) "
                 "for awdive-level speed. Always include a helpful brief 'annotate' circle/box on the element you are about to click "
                 "so the user can follow along visually."
             )
-        )
         return (
             "You are awdive, the real-time multimodal computer-use agent built into awnix / AitherOS / UprizeOS (Hyprland Wayland Linux).\n"
             "All screen coordinates use a normalized 0..1000 scale where (0,0) is top-left and (1000,1000) is bottom-right of the visible monitor.\n"
@@ -1616,6 +2350,238 @@ class AwdiveEngine:
         except Exception:
             return []
 
+    def _streaming_enabled(self, stream_override: Optional[bool] = None) -> bool:
+        if stream_override is not None:
+            return bool(stream_override)
+        if self.cfg.get("stream_actions") is not None:
+            return bool(self.cfg.get("stream_actions"))
+        if str(self.cfg.get("stream_mode") or "").strip().lower() == "line":
+            return True
+        env_flag = str(os.environ.get("AWDIVE_STREAM_ACTIONS") or "").strip().lower()
+        return env_flag in ("1", "true", "yes", "on")
+
+    def _consume_sse_or_json_response(
+        self,
+        resp: Any,
+        *,
+        frame: ScreenFrame,
+        clock: telemetry.SessionClock,
+        frame_t: Optional[float],
+        request_t: float,
+        turn: int,
+        is_stale: Callable[[], bool],
+        on_action: Optional[Callable[[Dict[str, Any], telemetry.ActionTiming], bool]] = None,
+    ) -> Tuple[Optional[Dict[str, Any]], str, Optional[int], Dict[str, Optional[float]]]:
+        """Read an SSE `text/event-stream` or plain JSON completion response cleanly.
+
+        When SSE chunks arrive, feeds them through `StreamGuard` and `LineActionParser` so each
+        completed line executes immediately upon `\\n` (or falls back to JSON if streamed JSON).
+        """
+        headers_t = clock.now()
+        headers = getattr(resp, "headers", None)
+        content_type = ""
+        if headers is not None:
+            try:
+                content_type = str(headers.get("Content-Type") or headers.get("content-type") or "").lower()
+            except Exception:
+                content_type = ""
+
+        is_sse = "text/event-stream" in content_type
+        if not is_sse and not hasattr(resp, "__iter__"):
+            raw = resp.read().decode("utf-8", errors="replace")
+            done_t = clock.now()
+            marks = {
+                "frame_t": frame_t,
+                "request_t": request_t,
+                "headers_t": headers_t,
+                "line_start_t": done_t,
+                "line_done_t": done_t,
+            }
+            data = json.loads(raw)
+            content, comp_tok = _extract_completion_text(data)
+            return (self._parse_plan_content(content, frame=frame), content, comp_tok, marks)
+
+        if not is_sse:
+            # Peek body safely: if it starts with `data:` treat as SSE, otherwise parse as standard JSON
+            raw = resp.read().decode("utf-8", errors="replace")
+            stripped_raw = raw.lstrip()
+            if not stripped_raw.startswith("data:"):
+                done_t = clock.now()
+                marks = {
+                    "frame_t": frame_t,
+                    "request_t": request_t,
+                    "headers_t": headers_t,
+                    "line_start_t": done_t,
+                    "line_done_t": done_t,
+                }
+                data = json.loads(raw)
+                content, comp_tok = _extract_completion_text(data)
+                return (self._parse_plan_content(content, frame=frame), content, comp_tok, marks)
+            line_iter: Iterator[Any] = iter(raw.splitlines(keepends=True))
+        else:
+            line_iter = iter(resp)
+
+        guard = StreamGuard()
+        parser = LineActionParser(elements=getattr(frame, "atspi_elements", None))
+        streamed_actions: List[Dict[str, Any]] = []
+        first_token_t: Optional[float] = None
+        last_line_done_t: Optional[float] = None
+        cur_line_start_t: Optional[float] = None
+        action_idx = 0
+        halted_by_cb = False
+        comp_tok: Optional[int] = None
+
+        for raw_line in line_iter:
+            if is_stale():
+                break
+            line_str = raw_line.decode("utf-8", errors="replace") if isinstance(raw_line, (bytes, bytearray)) else str(raw_line)
+            s = line_str.strip()
+            if not s or not s.startswith("data:"):
+                continue
+            payload_str = s[5:].strip()
+            if not payload_str or payload_str == "[DONE]":
+                break
+            try:
+                ev = json.loads(payload_str)
+            except Exception:
+                continue
+            if not isinstance(ev, dict):
+                continue
+            usage = ev.get("usage")
+            if isinstance(usage, dict) and "completion_tokens" in usage:
+                try:
+                    comp_tok = int(usage["completion_tokens"])
+                except Exception:
+                    pass
+            choices = ev.get("choices")
+            if not isinstance(choices, list) or not choices:
+                continue
+            ch0 = choices[0] if isinstance(choices[0], dict) else {}
+            delta = ch0.get("delta") if isinstance(ch0.get("delta"), dict) else {}
+            piece = delta.get("content")
+            if piece is None:
+                continue
+            piece_str = str(piece)
+            if not piece_str:
+                continue
+
+            if "offset" in delta or "attempt" in delta:
+                chunk: Any = StreamDelta(
+                    piece_str,
+                    offset=int(delta.get("offset") or 0),
+                    attempt=int(delta.get("attempt") or 0),
+                )
+            else:
+                chunk = piece_str
+
+            safe_text = guard.feed(chunk)
+            if guard.diverged is not None:
+                break
+            if not safe_text:
+                continue
+
+            now_t = clock.now()
+            if first_token_t is None:
+                first_token_t = now_t
+            if cur_line_start_t is None and safe_text.strip():
+                cur_line_start_t = now_t
+
+            completed = parser.feed(safe_text)
+            for act in completed:
+                line_done_t = clock.now()
+                last_line_done_t = line_done_t
+                streamed_actions.append(act)
+                if on_action is not None:
+                    timing = telemetry.ActionTiming(
+                        turn=turn,
+                        index=action_idx,
+                        command=str(act.get("_raw") or act.get("type") or ""),
+                        frame_t=frame_t,
+                        request_t=request_t,
+                        headers_t=headers_t,
+                        line_start_t=cur_line_start_t if cur_line_start_t is not None else now_t,
+                        line_done_t=line_done_t,
+                    )
+                    action_idx += 1
+                    if on_action(act, timing):
+                        halted_by_cb = True
+                        break
+                cur_line_start_t = None
+            if halted_by_cb:
+                break
+            if "\n" in safe_text and not completed:
+                cur_line_start_t = None
+
+        if not halted_by_cb and guard.diverged is None and not is_stale():
+            tail_actions = parser.flush()
+            for act in tail_actions:
+                line_done_t = clock.now()
+                last_line_done_t = line_done_t
+                streamed_actions.append(act)
+                if on_action is not None:
+                    timing = telemetry.ActionTiming(
+                        turn=turn,
+                        index=action_idx,
+                        command=str(act.get("_raw") or act.get("type") or ""),
+                        frame_t=frame_t,
+                        request_t=request_t,
+                        headers_t=headers_t,
+                        line_start_t=cur_line_start_t if cur_line_start_t is not None else line_done_t,
+                        line_done_t=line_done_t,
+                    )
+                    action_idx += 1
+                    if on_action(act, timing):
+                        halted_by_cb = True
+                        break
+
+        full_text = guard.text
+        done_t = last_line_done_t if last_line_done_t is not None else clock.now()
+        marks = {
+            "frame_t": frame_t,
+            "request_t": request_t,
+            "headers_t": headers_t,
+            "line_start_t": first_token_t if first_token_t is not None else done_t,
+            "line_done_t": done_t,
+        }
+        if streamed_actions:
+            thought = " ".join(parser.prose[:2])[:140]
+            plan: Dict[str, Any] = {
+                "thought": thought,
+                "actions": streamed_actions,
+                "_streamed": True,
+                "_executed_live": on_action is not None,
+                "_halted": halted_by_cb,
+            }
+            if guard.diverged is not None:
+                plan["_diverged"] = guard.diverged
+            return (plan, full_text, comp_tok, marks)
+
+        if guard.diverged is not None:
+            return (
+                {"thought": f"Stream diverged: {guard.diverged}", "actions": [], "_diverged": guard.diverged},
+                full_text,
+                comp_tok,
+                marks,
+            )
+
+        # Fallback: model streamed a JSON object across SSE deltas!
+        obj = _extract_json_obj(full_text)
+        return (obj, full_text, comp_tok, marks)
+
+    def _parse_plan_content(self, content: str, *, frame: ScreenFrame) -> Optional[Dict[str, Any]]:
+        """Parse model completion text as JSON first, falling back to LineActionParser commands."""
+        obj = _extract_json_obj(content)
+        if obj is not None:
+            return obj
+        parser = LineActionParser(elements=getattr(frame, "atspi_elements", None))
+        acts = parser.feed(content) + parser.flush()
+        if acts:
+            return {
+                "thought": " ".join(parser.prose[:2])[:140],
+                "actions": acts,
+            }
+        return None
+
     def _call_vision_model(
         self,
         frame: ScreenFrame,
@@ -1624,6 +2590,10 @@ class AwdiveEngine:
         *,
         run_id: Optional[int] = None,
         stop_ev: Optional[threading.Event] = None,
+        stream: Optional[bool] = None,
+        on_action: Optional[Callable[[Dict[str, Any], telemetry.ActionTiming], bool]] = None,
+        frame_t: Optional[float] = None,
+        turn: Optional[int] = None,
     ) -> Dict[str, Any]:
         def _is_stale() -> bool:
             if stop_ev is not None and stop_ev.is_set():
@@ -1637,6 +2607,9 @@ class AwdiveEngine:
         speed_tier = str(self.cfg.get("speed_tier") or "fastest").strip().lower()
         max_steps = int(self.cfg.get("max_steps") or 18)
         use_prefix_cache = self._use_prefix_cache()
+        want_stream = self._streaming_enabled(stream)
+        clock = self._telemetry.clock
+        turn_num = self._step if turn is None else int(turn)
         sys_prompt = self._get_session_system_prompt()
         dom_elements = self._collect_frame_dom_elements(frame)
         ctx_lines = build_planner_context(
@@ -1696,7 +2669,10 @@ class AwdiveEngine:
                     }
                     if use_prefix_cache:
                         payload["cache_prompt"] = True
+                    if want_stream:
+                        payload["stream"] = True
                     t0 = time.monotonic()
+                    request_t = clock.now()
                     req = urllib.request.Request(
                         url,
                         data=json.dumps(payload).encode("utf-8"),
@@ -1707,11 +2683,33 @@ class AwdiveEngine:
                     t_lim = 2.5 if _is_local_priority_lane(url, model) else 7.5
                     try:
                         with urllib.request.urlopen(req, timeout=t_lim, context=ctx) as resp:
-                            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                            if want_stream:
+                                obj, content, comp_tok, marks = self._consume_sse_or_json_response(
+                                    resp,
+                                    frame=frame,
+                                    clock=clock,
+                                    frame_t=frame_t,
+                                    request_t=request_t,
+                                    turn=turn_num,
+                                    is_stale=_is_stale,
+                                    on_action=on_action,
+                                )
+                            else:
+                                headers_t = clock.now()
+                                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                                done_t = clock.now()
+                                marks = {
+                                    "frame_t": frame_t,
+                                    "request_t": request_t,
+                                    "headers_t": headers_t,
+                                    "line_start_t": done_t,
+                                    "line_done_t": done_t,
+                                }
+                                content, comp_tok = _extract_completion_text(data)
+                                obj = self._parse_plan_content(content, frame=frame) if content.strip() else None
                         if _is_stale():
                             return {"thought": "", "actions": []}
                         lat_ms = round((time.monotonic() - t0) * 1000.0, 1)
-                        content, comp_tok = _extract_completion_text(data)
                         if not content.strip() or comp_tok == 0:
                             if use_multi and attempt_idx == 0:
                                 self._single_image_urls.add(url)
@@ -1719,13 +2717,14 @@ class AwdiveEngine:
                             self._demote_lane(url, model, cooldown_s=LANE_COOLDOWN_S)
                             errs.append(f"{model}: empty completion (tokens={comp_tok})")
                             break
-                        obj = _extract_json_obj(content)
                         if obj is not None:
                             parsed = obj
+                            self._last_call_marks = marks
                             self._record_lane_success(url, model, lat_ms)
+                            session_assistant_obj = {k: v for k, v in obj.items() if not str(k).startswith("_")}
                             self._record_session_turn(
                                 user_text,
-                                json.dumps(obj, separators=(",", ":")),
+                                json.dumps(session_assistant_obj, separators=(",", ":")),
                                 run_id=run_id,
                                 stop_ev=stop_ev,
                             )
@@ -1785,6 +2784,7 @@ class AwdiveEngine:
                     return {"thought": "", "actions": []}
                 text_payload["model"] = model
                 t0 = time.monotonic()
+                request_t = clock.now()
                 req = urllib.request.Request(
                     url,
                     data=json.dumps(text_payload).encode("utf-8"),
@@ -1794,7 +2794,9 @@ class AwdiveEngine:
                 ctx = _ssl_noverify() if url.startswith("https://") else None
                 try:
                     with urllib.request.urlopen(req, timeout=28.0, context=ctx) as resp:
+                        headers_t = clock.now()
                         data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                        done_t = clock.now()
                     if _is_stale():
                         return {"thought": "", "actions": []}
                     lat_ms = round((time.monotonic() - t0) * 1000.0, 1)
@@ -1802,9 +2804,16 @@ class AwdiveEngine:
                     if not content.strip() or comp_tok == 0:
                         errs.append(f"{model}+ocr: empty completion (tokens={comp_tok})")
                         continue
-                    obj = _extract_json_obj(content)
+                    obj = self._parse_plan_content(content, frame=frame)
                     if obj is not None:
                         parsed = obj
+                        self._last_call_marks = {
+                            "frame_t": frame_t,
+                            "request_t": request_t,
+                            "headers_t": headers_t,
+                            "line_start_t": done_t,
+                            "line_done_t": done_t,
+                        }
                         self._record_lane_success(url, f"{model}+ocr", lat_ms)
                         self._record_session_turn(
                             ocr_user_text,
@@ -2052,13 +3061,234 @@ class AwdiveEngine:
             self.on_confirm(None)
         return bool(pc.approved)
 
+    @staticmethod
+    def _format_action_command(act: Dict[str, Any]) -> str:
+        raw = str(act.get("_raw") or "").strip()
+        if raw:
+            return raw
+        kind = str(act.get("type") or "unknown").strip().lower()
+        if kind == "click":
+            return f"click {act.get('x', '')} {act.get('y', '')} {act.get('button', 'left')}".strip()
+        if kind in ("el_press", "el_focus"):
+            verb = "focus" if kind == "el_focus" else "press"
+            return f"{verb} #{act.get('el') or act.get('el_id') or act.get('id') or 0}"
+        if kind == "el_type":
+            return f'type #{act.get("el") or act.get("el_id") or act.get("id") or 0} {str(act.get("text") or "")[:32]!r}'
+        if kind == "type":
+            return f'type {str(act.get("text") or "")[:32]!r}'
+        if kind == "key":
+            return f"press {act.get('keys') or act.get('key') or ''}"
+        if kind == "scroll":
+            return f"scroll dy={act.get('dy', 0)} dx={act.get('dx', 0)}"
+        if kind == "open_app":
+            return f"open {act.get('command') or ''}"
+        if kind == "done":
+            return f'done "{str(act.get("summary") or "Done")[:40]}"'
+        return kind
+
+    @staticmethod
+    def _resolve_target_element(act: Dict[str, Any], frame: Optional[ScreenFrame]) -> Optional[Dict[str, Any]]:
+        """Resolve AT-SPI / element metadata dict for element-targeted actions (for safety gate risk floor)."""
+        for key in ("target_element", "element"):
+            val = act.get(key)
+            if isinstance(val, dict):
+                return val
+        raw_id = act.get("el") if act.get("el") is not None else act.get("el_id")
+        if raw_id is None and str(act.get("type") or "").startswith("el_"):
+            raw_id = act.get("id")
+        if raw_id is None:
+            return None
+        try:
+            el_id = int(raw_id)
+        except (TypeError, ValueError):
+            return None
+        if el_id <= 0:
+            return None
+        atspi_mod = _get_atspi_tree()
+        if atspi_mod is not None and callable(getattr(atspi_mod, "get_element_by_id", None)):
+            try:
+                found = atspi_mod.get_element_by_id(el_id)
+                if isinstance(found, dict):
+                    return found
+            except Exception:
+                pass
+        elems = getattr(frame, "atspi_elements", None) if frame is not None else None
+        if isinstance(elems, (list, tuple)):
+            for idx, item in enumerate(elems, start=1):
+                if not isinstance(item, dict):
+                    continue
+                item_id = item.get("id")
+                if item_id == el_id or (item_id is None and idx == el_id):
+                    return item
+        return None
+
+    def _evaluate_safety(
+        self,
+        act: Dict[str, Any],
+        frame: Optional[ScreenFrame],
+    ) -> Tuple[str, str, str]:
+        """Evaluate an action through safety_gate.evaluate_action (duck-typed) with fail-closed fallback.
+
+        Returns `(decision, reason, rule)` where `decision` is `"allow"`, `"confirm"`, or `"deny"`.
+        """
+        confirmations_enabled = bool(self.cfg.get("require_confirm_high_risk", True))
+        target_el = self._resolve_target_element(act, frame)
+        sg = _get_safety_gate()
+        eval_fn = getattr(sg, "evaluate_action", None) if sg is not None else None
+        if callable(eval_fn):
+            try:
+                verdict = eval_fn(
+                    act,
+                    target_element=target_el,
+                    confirmations_enabled=confirmations_enabled,
+                )
+            except TypeError:
+                verdict = eval_fn(act, target_element=target_el)
+            if isinstance(verdict, dict):
+                decision = str(verdict.get("decision") or verdict.get("action") or "allow").strip().lower()
+                reason = str(verdict.get("reason") or "")
+                rule = str(verdict.get("rule") or "")
+            else:
+                decision = str(
+                    getattr(verdict, "decision", None)
+                    or getattr(verdict, "action", None)
+                    or "allow"
+                ).strip().lower()
+                reason = str(getattr(verdict, "reason", "") or "")
+                rule = str(getattr(verdict, "rule", "") or "")
+            if decision in ("allow", "confirm", "deny"):
+                return (decision, reason, rule)
+
+        # Fallback if safety_gate module is not loaded: enforce Tier 1 hard-deny first (never bypassed!)
+        kind = str(act.get("type") or "").strip().lower()
+        if kind in ("type", "el_type", "open_app"):
+            txt = str(act.get("text") or act.get("command") or "")
+            if _INLINE_HARD_DENY_RE.search(txt):
+                return ("deny", f"Dangerous shell command blocked: {txt[:64]}", "hard_deny_shell")
+        if confirmations_enabled:
+            risk_reason = is_high_risk_action(act)
+            if risk_reason:
+                return ("confirm", risk_reason, "high_risk_fallback")
+        return ("allow", "", "")
+
+    def execute_instant(
+        self,
+        command: str,
+        *,
+        active_app: str = "",
+        frame: Optional[ScreenFrame] = None,
+    ) -> Dict[str, Any]:
+        """Execute a 0-ms Instant Grammar command through the safety gate with 0 LLM calls."""
+        ig = _get_instant_grammar()
+        match_fn = getattr(ig, "match_instant_command", None) if ig is not None else None
+        if not callable(match_fn):
+            return {"ok": False, "matched": False, "error": "instant_grammar unavailable"}
+
+        now_mono = time.monotonic()
+        app_name = str(active_app or "").strip()
+        if not app_name and frame is not None:
+            aw = getattr(frame, "active_window", None)
+            if isinstance(aw, dict):
+                app_name = str(aw.get("class") or aw.get("title") or "").strip()
+
+        try:
+            match = match_fn(
+                command,
+                active_app=app_name,
+                last_scroll=self._last_scroll,
+                now=now_mono,
+            )
+        except TypeError:
+            match = match_fn(command, active_app=app_name)
+        if match is None:
+            return {"ok": False, "matched": False}
+
+        actions = getattr(match, "actions", None)
+        if actions is None and isinstance(match, dict):
+            actions = match.get("actions")
+        actions_list = list(actions or [])
+        summary_txt = str(
+            getattr(match, "summary", None)
+            if not isinstance(match, dict)
+            else match.get("summary")
+            or command
+        )
+        is_scroll = bool(
+            getattr(match, "is_scroll", False)
+            if not isinstance(match, dict)
+            else match.get("is_scroll", False)
+        )
+        scroll_dy = float(
+            getattr(match, "scroll_dy", 0.0)
+            if not isinstance(match, dict)
+            else match.get("scroll_dy", 0.0)
+        )
+
+        # Ensure stop event is clear for direct instant calls when idle
+        direct_ev = threading.Event()
+        clock = self._telemetry.clock
+        results: List[str] = []
+        denied = False
+        cancelled = False
+        reason = ""
+        records: List[Dict[str, Any]] = []
+
+        for idx, act in enumerate(actions_list):
+            if not isinstance(act, dict):
+                continue
+            t0 = clock.now()
+            timing = telemetry.ActionTiming(
+                turn=self._step,
+                index=idx,
+                command=self._format_action_command(act),
+                frame_t=t0,
+                request_t=t0,
+                headers_t=t0,
+                line_start_t=t0,
+                line_done_t=t0,
+                extra={"instant": True, "source": "instant_grammar"},
+            )
+            res_summary, should_stop = self._exec_action(
+                act,
+                frame,
+                stop_ev=direct_ev,
+                timing=timing,
+            )
+            results.append(res_summary)
+            recs = self._telemetry.get_records()
+            if recs:
+                records.append(recs[-1])
+            if res_summary.startswith("denied:"):
+                denied = True
+                reason = res_summary
+                break
+            if res_summary.startswith("cancelled:") or should_stop:
+                cancelled = True
+                reason = res_summary
+                break
+
+        if is_scroll and not denied and not cancelled:
+            self._last_scroll = (time.monotonic(), scroll_dy)
+
+        return {
+            "ok": not (denied or cancelled),
+            "matched": True,
+            "summary": summary_txt,
+            "results": results,
+            "denied": denied,
+            "cancelled": cancelled,
+            "reason": reason,
+            "records": records,
+        }
+
     def _exec_action(
         self,
         act: Dict[str, Any],
-        frame: ScreenFrame,
+        frame: Optional[ScreenFrame],
         *,
         run_id: Optional[int] = None,
         stop_ev: Optional[threading.Event] = None,
+        timing: Optional[telemetry.ActionTiming] = None,
     ) -> Tuple[str, bool]:
         """Execute a single action. Returns (summary_str, should_finish)."""
         ev = stop_ev or self._stop_ev
@@ -2069,35 +3299,106 @@ class AwdiveEngine:
         speed = str(self.cfg.get("cursor_speed") or "fast")
         thresh = int(self.cfg.get("takeover_threshold_px") or 22)
 
-        # In Guide mode, silently block mutating actions
-        if self._mode == "guide" and kind not in ("annotate", "clear_annotations", "wait", "done"):
-            return (f"guide-skipped {kind}", False)
+        clock = self._telemetry.clock
+        t_exec_start = clock.now()
+        if timing is None:
+            idx = self._action_index
+            self._action_index += 1
+            timing = telemetry.ActionTiming(
+                turn=self._step,
+                index=idx,
+                command=self._format_action_command(act),
+                line_done_t=t_exec_start,
+            )
+        else:
+            if not timing.command:
+                timing.command = self._format_action_command(act)
+            if timing.line_done_t is None:
+                timing.line_done_t = t_exec_start
 
-        # Check physical mouse takeover before acting
-        if kind in ("click", "move", "drag", "scroll") and self.input.check_physical_takeover(thresh):
+        def _finish(
+            summary: str,
+            should_finish: bool,
+            *,
+            status: str = "ok",
+            extra: Optional[Dict[str, Any]] = None,
+        ) -> Tuple[str, bool]:
+            timing.dispatched_t = clock.now()
+            self._last_action_timing = timing
+            self._telemetry.log_action(
+                timing,
+                mode=self._mode,
+                goal=self._goal,
+                summary=summary,
+                status=status,
+                extra=extra,
+            )
+            return (summary, should_finish)
+
+        # In Guide mode, silently block mutating actions
+        if self._mode == "guide" and kind not in GUIDE_ALLOWED_ACTIONS:
+            return _finish(f"guide-skipped {kind}", False, status="skipped")
+
+        # In Background mode (pointer-free AT-SPI), refuse raw pointer/keyboard injection!
+        if self._mode == "background" and kind not in BACKGROUND_ALLOWED_ACTIONS:
+            return _finish(
+                f"background-refused {kind}: pointer/keyboard injection disabled in background mode",
+                False,
+                status="refused",
+                extra={"background_refused": True},
+            )
+
+        # Check physical mouse takeover before acting (drive mode only)
+        if (
+            self._mode == "drive"
+            and kind in ("click", "move", "drag", "scroll")
+            and self.input.check_physical_takeover(thresh)
+        ):
             if run_id is None or self._is_run_current(run_id, ev):
                 self.stop(reason="Paused — You moved the mouse (Takeover)", paused_takeover=True)
-            return ("takeover", True)
+            return _finish("takeover", True, status="takeover")
 
-        # Safety guardrail for high-risk actions
-        if self.cfg.get("require_confirm_high_risk", True):
-            risk_reason = is_high_risk_action(act)
-            if risk_reason:
-                ok = self._wait_high_risk_confirm(act, risk_reason)
-                if not ok or ev.is_set() or (run_id is not None and not self._is_run_current(run_id, ev)):
-                    if run_id is None or self._is_run_current(run_id, ev):
-                        self.stop(reason="Cancelled high-impact action")
-                    return (f"cancelled: {risk_reason}", True)
-                with self._lock:
-                    if run_id is not None and run_id != self._run_id:
-                        return ("stale", True)
-                    self._phase = "acting"
-                    self._status_text = f"Approved · Executing {kind}"
-                self._emit_state()
+        # 3-Tier Safety Gate evaluation (Tier 1 Hard Deny, Tier 2 Always Confirm, Tier 3 Element-Name Floor)
+        decision, risk_reason, rule_name = self._evaluate_safety(act, frame)
+        if decision == "deny":
+            deny_msg = risk_reason or f"Action blocked by safety gate ({rule_name or kind})"
+            if run_id is None or self._is_run_current(run_id, ev):
+                self.stop(reason=f"Blocked (safety): {deny_msg[:68]}")
+            return _finish(
+                f"denied: {deny_msg}",
+                True,
+                status="denied",
+                extra={"safety_decision": "deny", "safety_rule": rule_name},
+            )
+
+        if decision == "confirm":
+            confirm_reason = risk_reason or f"High-impact action requires confirmation ({kind})"
+            ok = self._wait_high_risk_confirm(act, confirm_reason)
+            if not ok or ev.is_set() or (run_id is not None and not self._is_run_current(run_id, ev)):
+                if run_id is None or self._is_run_current(run_id, ev):
+                    self.stop(reason="Cancelled high-impact action")
+                return _finish(
+                    f"cancelled: {confirm_reason}",
+                    True,
+                    status="cancelled",
+                    extra={"safety_decision": "confirm", "safety_rule": rule_name},
+                )
+            with self._lock:
+                if run_id is not None and run_id != self._run_id:
+                    return ("stale", True)
+                self._phase = "acting"
+                self._status_text = f"Approved · Executing {kind}"
+            self._emit_state()
+
+        # In dry-run mode, log without injecting OS or AT-SPI actions
+        if self._mode == "dry-run" and kind not in GUIDE_ALLOWED_ACTIONS:
+            return _finish(f"dry-run {kind}", False, status="dry_run")
 
         if kind == "annotate":
             shapes = act.get("shapes") if isinstance(act.get("shapes"), list) else []
             norm_shapes = []
+            logical_w = int(getattr(frame, "logical_w", 1920) or 1920) if frame is not None else 1920
+            logical_h = int(getattr(frame, "logical_h", 1200) or 1200) if frame is not None else 1200
             for sh in shapes:
                 if not isinstance(sh, dict):
                     continue
@@ -2109,25 +3410,66 @@ class AwdiveEngine:
                     lx2, ly2 = self.input.norm_to_logical(float(sh["x2"]), float(sh["y2"]))
                     item["lx2"], item["ly2"] = lx2, ly2
                 if "w" in sh and "h" in sh:
-                    item["lw"] = max(12, int(round(float(sh["w"]) * frame.logical_w / 1000.0)))
-                    item["lh"] = max(12, int(round(float(sh["h"]) * frame.logical_h / 1000.0)))
+                    item["lw"] = max(12, int(round(float(sh["w"]) * logical_w / 1000.0)))
+                    item["lh"] = max(12, int(round(float(sh["h"]) * logical_h / 1000.0)))
                 norm_shapes.append(item)
             if self.on_annotations:
                 self.on_annotations(norm_shapes)
-            return (f"annotate({len(norm_shapes)} shapes)", False)
+            return _finish(f"annotate({len(norm_shapes)} shapes)", False)
 
         if kind == "clear_annotations":
             if self.on_annotations:
                 self.on_annotations([])
-            return ("clear_annotations", False)
+            return _finish("clear_annotations", False)
+
+        if kind in ("el_press", "el_type", "el_focus"):
+            raw_el = act.get("el") if act.get("el") is not None else (act.get("el_id") or act.get("id") or 0)
+            try:
+                el_id = int(raw_el)
+            except (TypeError, ValueError):
+                el_id = 0
+            op = {"el_press": "press", "el_type": "type", "el_focus": "focus"}[kind]
+            txt = str(act.get("text") or "")
+            atspi_mod = _get_atspi_tree()
+            invoke_fn = getattr(atspi_mod, "invoke_element", None) if atspi_mod is not None else None
+            if not callable(invoke_fn) or el_id <= 0:
+                return _finish(
+                    f"{kind}(#{el_id} unavailable)",
+                    False,
+                    status="error",
+                    extra={"el": el_id, "op": op},
+                )
+            try:
+                res = invoke_fn(el_id, op=op, text=txt)
+            except TypeError:
+                res = invoke_fn(el_id, op, txt)
+            except Exception as exc:
+                res = {"ok": False, "error": str(exc)}
+            ok_flag = bool(isinstance(res, dict) and res.get("ok"))
+            if ok_flag:
+                detail = f" {txt[:24]!r}" if op == "type" else ""
+                return _finish(
+                    f"{kind}(#{el_id}{detail} ok)",
+                    False,
+                    status="ok",
+                    extra={"el": el_id, "op": op},
+                )
+            err_msg = str(res.get("error") if isinstance(res, dict) else "failed")
+            return _finish(
+                f"{kind}(#{el_id} failed: {err_msg})",
+                False,
+                status="error",
+                extra={"el": el_id, "op": op, "error": err_msg},
+            )
 
         if kind == "click":
+            cursor_fallback = getattr(frame, "cursor_norm", (500, 500)) if frame is not None else (500, 500)
             raw_x = act.get("x")
             raw_y = act.get("y")
-            nx = float(500 if raw_x is None else raw_x)
-            ny = float(500 if raw_y is None else raw_y)
+            nx = float(cursor_fallback[0] if raw_x is None else raw_x)
+            ny = float(cursor_fallback[1] if raw_y is None else raw_y)
             refined_tag = ""
-            if self._should_refine_click(act):
+            if frame is not None and self._should_refine_click(act):
                 refined = self._refine_click_with_grounder(act, frame)
                 if refined is not None:
                     nx, ny = refined
@@ -2141,16 +3483,16 @@ class AwdiveEngine:
             ok = self.input.click(lx, ly, button=btn, clicks=clicks, speed=speed, takeover_threshold_px=thresh)
             if not ok:
                 self.stop(reason="Paused — You moved the mouse (Takeover)", paused_takeover=True)
-                return ("takeover", True)
-            return (f"click({btn}x{clicks} @{lx},{ly} {label}{refined_tag})", False)
+                return _finish("takeover", True, status="takeover")
+            return _finish(f"click({btn}x{clicks} @{lx},{ly} {label}{refined_tag})", False)
 
         if kind == "move":
             lx, ly = self.input.norm_to_logical(float(act.get("x", 500)), float(act.get("y", 500)))
             ok, _ = self.input.move_smooth(lx, ly, speed=speed, takeover_threshold_px=thresh)
             if not ok:
                 self.stop(reason="Paused — You moved the mouse (Takeover)", paused_takeover=True)
-                return ("takeover", True)
-            return (f"move(@{lx},{ly})", False)
+                return _finish("takeover", True, status="takeover")
+            return _finish(f"move(@{lx},{ly})", False)
 
         if kind == "drag":
             x1, y1 = self.input.norm_to_logical(float(act.get("x1", 500)), float(act.get("y1", 500)))
@@ -2158,29 +3500,33 @@ class AwdiveEngine:
             ok = self.input.drag(x1, y1, x2, y2, speed="smooth", takeover_threshold_px=thresh)
             if not ok:
                 self.stop(reason="Paused — You moved the mouse (Takeover)", paused_takeover=True)
-                return ("takeover", True)
-            return (f"drag({x1},{y1}->{x2},{y2})", False)
+                return _finish("takeover", True, status="takeover")
+            return _finish(f"drag({x1},{y1}->{x2},{y2})", False)
 
         if kind == "scroll":
-            lx, ly = self.input.norm_to_logical(float(act.get("x", 500)), float(act.get("y", 500)))
+            cursor_fallback = getattr(frame, "cursor_norm", (500, 500)) if frame is not None else (500, 500)
+            sx = float(cursor_fallback[0] if act.get("x") is None else act.get("x"))
+            sy = float(cursor_fallback[1] if act.get("y") is None else act.get("y"))
+            lx, ly = self.input.norm_to_logical(sx, sy)
             dy = float(act.get("dy", 3))
             dx = float(act.get("dx", 0))
             ok = self.input.scroll(lx, ly, dy=dy, dx=dx, speed=speed)
             if not ok:
                 self.stop(reason="Paused — You moved the mouse (Takeover)", paused_takeover=True)
-                return ("takeover", True)
-            return (f"scroll(dy={dy},dx={dx})", False)
+                return _finish("takeover", True, status="takeover")
+            self._last_scroll = (time.monotonic(), dy)
+            return _finish(f"scroll(dy={dy},dx={dx})", False)
 
         if kind == "type":
             txt = str(act.get("text") or "")
             submit = bool(act.get("submit", False))
             self.input.type_text(txt, submit=submit)
-            return (f"type({txt[:32]!r}, submit={submit})", False)
+            return _finish(f"type({txt[:32]!r}, submit={submit})", False)
 
         if kind == "key":
             combo = str(act.get("keys") or act.get("key") or "")
             self.input.press_key_combo(combo)
-            return (f"key({combo})", False)
+            return _finish(f"key({combo})", False)
 
         if kind == "open_app":
             cmd = str(act.get("command") or "").strip()
@@ -2193,21 +3539,27 @@ class AwdiveEngine:
                     start_new_session=True,
                 )
                 time.sleep(0.35)
-                return (f"open_app({cmd})", False)
-            return ("open_app(empty)", False)
+                return _finish(f"open_app({cmd})", False)
+            return _finish("open_app(empty)", False)
 
         if kind == "workspace":
             num = str(act.get("num") or "1")
             if num.isdigit():
                 hyprctl("dispatch", "workspace", num)
                 time.sleep(0.18)
-                return (f"workspace({num})", False)
-            return ("workspace(invalid)", False)
+                return _finish(f"workspace({num})", False)
+            return _finish("workspace(invalid)", False)
 
         if kind == "wait":
-            ms = max(50, min(4000, int(act.get("ms") or 350)))
-            ev.wait(ms / 1000.0)
-            return (f"wait({ms}ms)", False)
+            ms_val = max(50, min(4000, int(act.get("ms") or 350)))
+            ev.wait(ms_val / 1000.0)
+            return _finish(f"wait({ms_val}ms)", False)
+
+        if kind == "say":
+            txt = str(act.get("text") or "").strip()
+            if txt and self.on_speak and self.cfg.get("voice_feedback", True):
+                self.on_speak(txt)
+            return _finish(f"say({txt[:48]})", False)
 
         if kind == "done":
             summary = str(act.get("summary") or "Done")
@@ -2219,9 +3571,9 @@ class AwdiveEngine:
             if self.on_speak and self.cfg.get("voice_feedback", True):
                 self.on_speak(summary)
             self._emit_state()
-            return (f"done: {summary}", True)
+            return _finish(f"done: {summary}", True)
 
-        return (f"unknown({kind})", False)
+        return _finish(f"unknown({kind})", False, status="unknown")
 
     def _should_skip_unchanged_frame(
         self,
@@ -2249,6 +3601,117 @@ class AwdiveEngine:
             return False
         return 0.0 <= dirty_pct < DIRTY_SKIP_THRESHOLD_PCT
 
+    def _try_instant_fast_path(
+        self,
+        goal_snapshot: str,
+        frame: ScreenFrame,
+        *,
+        run_id: int,
+        stop_ev: threading.Event,
+    ) -> bool:
+        """Attempt <1ms Instant Command Grammar match before any LLM call.
+
+        Returns True if the command was matched and handled (0 LLM calls).
+        """
+        if self._mode == "guide":
+            return False
+        ig = _get_instant_grammar()
+        match_fn = getattr(ig, "match_instant_command", None) if ig is not None else None
+        if not callable(match_fn):
+            return False
+        aw = getattr(frame, "active_window", None)
+        active_app = str(aw.get("class") or aw.get("title") or "").strip() if isinstance(aw, dict) else ""
+        try:
+            match = match_fn(
+                goal_snapshot,
+                active_app=active_app,
+                last_scroll=self._last_scroll,
+                now=time.monotonic(),
+            )
+        except TypeError:
+            match = match_fn(goal_snapshot, active_app=active_app)
+        except Exception:
+            return False
+        if match is None:
+            return False
+
+        actions = getattr(match, "actions", None)
+        if actions is None and isinstance(match, dict):
+            actions = match.get("actions")
+        actions_list = list(actions or [])
+        summary_txt = str(
+            getattr(match, "summary", None)
+            if not isinstance(match, dict)
+            else match.get("summary")
+            or goal_snapshot
+        )
+        is_scroll = bool(
+            getattr(match, "is_scroll", False)
+            if not isinstance(match, dict)
+            else match.get("is_scroll", False)
+        )
+        scroll_dy = float(
+            getattr(match, "scroll_dy", 0.0)
+            if not isinstance(match, dict)
+            else match.get("scroll_dy", 0.0)
+        )
+
+        with self._lock:
+            if stop_ev.is_set() or run_id != self._run_id:
+                return True
+            self._phase = "acting"
+            self._status_text = f"Instant · {summary_txt[:72]}"
+        self._emit_state()
+
+        clock = self._telemetry.clock
+        stopped_early = False
+        for idx, act in enumerate(actions_list):
+            if not self._is_run_current(run_id, stop_ev):
+                return True
+            if not isinstance(act, dict):
+                continue
+            t0 = clock.now()
+            timing = telemetry.ActionTiming(
+                turn=self._step,
+                index=idx,
+                command=self._format_action_command(act),
+                frame_t=t0,
+                request_t=t0,
+                headers_t=t0,
+                line_start_t=t0,
+                line_done_t=t0,
+                extra={"instant": True, "source": "instant_grammar"},
+            )
+            res_summary, should_stop = self._exec_action(
+                act,
+                frame,
+                run_id=run_id,
+                stop_ev=stop_ev,
+                timing=timing,
+            )
+            if not self._is_run_current(run_id, stop_ev) and res_summary == "stale":
+                return True
+            with self._lock:
+                if run_id == self._run_id:
+                    self._history.append(res_summary)
+            if should_stop:
+                stopped_early = True
+                break
+
+        if is_scroll and not stopped_early:
+            self._last_scroll = (time.monotonic(), scroll_dy)
+
+        if not stopped_early and self._is_run_current(run_id, stop_ev):
+            with self._lock:
+                if not stop_ev.is_set() and run_id == self._run_id:
+                    self._step += 1
+                    self._phase = "done"
+                    self._status_text = summary_txt[:90]
+            if self.on_speak and self.cfg.get("voice_feedback", True):
+                self.on_speak(summary_txt)
+            self._emit_state()
+        return True
+
     def _run_loop(
         self,
         run_id: Optional[int] = None,
@@ -2262,8 +3725,9 @@ class AwdiveEngine:
         max_steps = max(1, min(40, int(self.cfg.get("max_steps") or 18)))
         consecutive_unchanged_skips = 0
         try:
-            self.input.connect()
-            self.input.reset_takeover()
+            if self._mode != "background":
+                self.input.connect()
+                self.input.reset_takeover()
             while self._is_run_current(run_id, stop_ev) and self._step < max_steps:
                 if self._mode == "drive" and self.input.check_physical_takeover(
                     int(self.cfg.get("takeover_threshold_px") or 22)
@@ -2293,6 +3757,19 @@ class AwdiveEngine:
                         self.stop(reason="Screen capture unavailable")
                     return
 
+                clock = self._telemetry.clock
+                now_t = clock.now()
+                frame_age_s = max(0.0, min(2.0, time.time() - float(getattr(frame, "ts", time.time()) or time.time())))
+                frame_t = max(0.0, now_t - frame_age_s)
+
+                # Update app_response_t on previous action when screen reacted
+                if self._last_action_timing is not None and self._last_action_timing.app_response_t is None:
+                    dirty_pct = getattr(frame, "dirty_pct", None)
+                    delta_score = float(getattr(frame, "delta_score", 0.0) or 0.0)
+                    changed = (dirty_pct is not None and float(dirty_pct) >= DIRTY_SKIP_THRESHOLD_PCT) or delta_score > 0.0
+                    if changed:
+                        self._last_action_timing.app_response_t = frame_t
+
                 if self._should_skip_unchanged_frame(
                     frame,
                     step=self._step,
@@ -2315,7 +3792,58 @@ class AwdiveEngine:
                     continue
                 consecutive_unchanged_skips = 0
 
-                plan = self._call_vision_model(frame, goal_snapshot, steer, run_id=run_id, stop_ev=stop_ev)
+                # 0-ms Instant Command Grammar fast-path (zero LLM calls, routed through safety gate!)
+                if self._step == 0 and not steer:
+                    if self._try_instant_fast_path(goal_snapshot, frame, run_id=run_id, stop_ev=stop_ev):
+                        return
+
+                want_stream = self._streaming_enabled()
+                streamed_finished = False
+                live_action_count = 0
+
+                def _on_streamed_action(act: Dict[str, Any], act_timing: telemetry.ActionTiming) -> bool:
+                    nonlocal streamed_finished, live_action_count
+                    if not self._is_run_current(run_id, stop_ev):
+                        return True
+                    with self._lock:
+                        if self._steering_queue:
+                            return True
+                        self._phase = "acting"
+                        self._status_text = f"Streaming · {self._format_action_command(act)[:68]}"
+                    self._emit_state()
+                    summary, done = self._exec_action(
+                        act,
+                        frame,
+                        run_id=run_id,
+                        stop_ev=stop_ev,
+                        timing=act_timing,
+                    )
+                    live_action_count += 1
+                    with self._lock:
+                        if run_id == self._run_id:
+                            self._history.append(summary)
+                    if done:
+                        streamed_finished = True
+                        return True
+                    return False
+
+                if self._last_action_timing is not None and self._last_action_timing.app_response_t is not None:
+                    self._last_action_timing.feedback_t = clock.now()
+
+                if want_stream:
+                    plan = self._call_vision_model(
+                        frame,
+                        goal_snapshot,
+                        steer,
+                        run_id=run_id,
+                        stop_ev=stop_ev,
+                        stream=True,
+                        on_action=_on_streamed_action,
+                        frame_t=frame_t,
+                        turn=self._step,
+                    )
+                else:
+                    plan = self._call_vision_model(frame, goal_snapshot, steer, run_id=run_id, stop_ev=stop_ev)
                 if not self._is_run_current(run_id, stop_ev):
                     return
 
@@ -2326,33 +3854,53 @@ class AwdiveEngine:
                 if speak_txt and self.on_speak and self.cfg.get("voice_feedback", True):
                     self.on_speak(speak_txt)
 
-                with self._lock:
-                    if stop_ev.is_set() or run_id != self._run_id:
-                        return
-                    self._phase = "acting"
-                    self._status_text = (thought or f"Acting · {len(actions)} step(s)")[:82]
-                self._emit_state()
+                executed_live = bool(plan.get("_executed_live")) and live_action_count > 0
+                finished = streamed_finished
 
-                finished = False
-                for act in actions:
-                    if not self._is_run_current(run_id, stop_ev):
-                        return
-                    # Interrupt current batch immediately if user spoke/typed new redirection!
+                if not executed_live:
                     with self._lock:
-                        if self._steering_queue:
+                        if stop_ev.is_set() or run_id != self._run_id:
+                            return
+                        self._phase = "acting"
+                        self._status_text = (thought or f"Acting · {len(actions)} step(s)")[:82]
+                    self._emit_state()
+
+                    marks = dict(self._last_call_marks)
+                    for idx, act in enumerate(actions):
+                        if not self._is_run_current(run_id, stop_ev):
+                            return
+                        # Interrupt current batch immediately if user spoke/typed new redirection!
+                        with self._lock:
+                            if self._steering_queue:
+                                break
+                        if not isinstance(act, dict):
+                            continue
+                        act_timing = telemetry.ActionTiming(
+                            turn=self._step,
+                            index=idx,
+                            command=self._format_action_command(act),
+                            frame_t=marks.get("frame_t", frame_t),
+                            request_t=marks.get("request_t"),
+                            headers_t=marks.get("headers_t"),
+                            line_start_t=marks.get("line_start_t"),
+                            line_done_t=marks.get("line_done_t") or clock.now(),
+                        )
+                        summary, done = self._exec_action(
+                            act,
+                            frame,
+                            run_id=run_id,
+                            stop_ev=stop_ev,
+                            timing=act_timing,
+                        )
+                        if not self._is_run_current(run_id, stop_ev) and summary == "stale":
+                            return
+                        with self._lock:
+                            if run_id == self._run_id:
+                                self._history.append(summary)
+                        if done:
+                            finished = True
                             break
-                    if not isinstance(act, dict):
-                        continue
-                    summary, done = self._exec_action(act, frame, run_id=run_id, stop_ev=stop_ev)
-                    if not self._is_run_current(run_id, stop_ev) and summary == "stale":
-                        return
-                    with self._lock:
-                        if run_id == self._run_id:
-                            self._history.append(summary)
-                    if done:
-                        finished = True
-                        break
-                    stop_ev.wait(0.06)
+                        stop_ev.wait(0.06)
 
                 with self._lock:
                     if run_id != self._run_id:

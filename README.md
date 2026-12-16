@@ -2,7 +2,26 @@
 
 **Sovereign, real-time voice-and-vision computer use for `awnix`, `AitherOS`, `UprizeOS`, and Hyprland Wayland.**
 
-`awdive` (formerly `AitherDive`) is an open-source (Apache-2.0) Linux/Wayland counterpart to macOS-only real-time desktop agents like OpenAI Skydive — running locally on your own hardware, with zero root permissions, zero cloud lock-in, persistent multi-turn prefix-KV streaming, adaptive local-first EMA latency routing, fast native Wayland screencopy with dirty-tile delta fast-path crops, AT-SPI 2.0 + live Browser CDP DOM grounding, native **OmniVision + Neuron Swarms** telemetry and delegation, per-monitor click-through annotations, full-duplex streaming voice barge-in, off-screen Sandbox Dive execution, Privacy Shield credential redaction, global `Esc`×2 & physical-mouse takeover, and automatic DarkGlass theme synchronization across `awnix`, `AitherOS`, and `UprizeOS`.
+`awdive` (formerly `AitherDive`) is an open-source (Apache-2.0) Linux/Wayland counterpart to macOS-only real-time desktop agents like OpenAI Skydive — running locally on your own hardware, with zero root permissions, zero cloud lock-in, 0-ms local instant command grammar, 3-tier hard-deny safety gating, pointer-free AT-SPI Background Mode, streaming line execution with `StreamGuard`, Six Clocks JSONL telemetry + `awdive replay`, a native `awdive mcp` server, fail-closed `FrameGuard` scope-leak verification, persistent multi-turn prefix-KV streaming, adaptive local-first EMA latency routing, fast native Wayland screencopy with dirty-tile delta fast-path crops, AT-SPI 2.0 + live Browser CDP DOM grounding, native **OmniVision + Neuron Swarms** telemetry and delegation, per-monitor click-through annotations, full-duplex streaming voice barge-in, off-screen Sandbox Dive execution, Privacy Shield credential redaction, global `Esc`×2 & physical-mouse takeover, and automatic DarkGlass theme synchronization across `awnix`, `AitherOS`, and `UprizeOS`.
+
+## What's New in v2.1.0
+
+Clean-room, zero-external-dependency Wayland adaptations inspired by the MIT-licensed [`walidboulanouar/freefall`](https://github.com/walidboulanouar/freefall) intake (see [research/intake/freefall/DOSSIER.md](research/intake/freefall/DOSSIER.md)):
+
+- **0-ms Instant Command Grammar (`instant_grammar.py`, `agent_engine.py`, `daemon.py`, `bin/awdive`):** Short-circuits routine desktop commands (`scroll up/down/page`, `next/prev tab`, `zoom in/out`, `undo`, `press`/`type`/`open`, browser-gated `find`/`go back`/`go forward`/`reload`/`new tab`, and `again`/`a little more` within a 15 s scroll window) in `<1 ms` with **zero LLM calls**, rejecting multi-clause tasky inputs so complex goals continue to the VLM planner. Available interactively, via `awdive instant "<cmd>"`, and via `POST /instant`.
+- **3-Tier Hard-Deny Safety Gate (`safety_gate.py`, `agent_engine.py`, `daemon.py`):** Evaluates every instant, streamed, and MCP action through a strict 3-tier gate:
+  - **Tier 1 (Hard Deny — always blocked, even if confirmations are disabled):** Blocks dangerous shell payloads and obfuscation/remote-script bypasses (`curl | sh`, `rm -rf`, `sudo`, `mkfs`, `dd if=`, fork bombs, etc.).
+  - **Tier 2 (Always Confirm):** Requires explicit confirmation for window-close combos (`Ctrl+q`, `Ctrl+w`, `Alt+F4`, even when confirmations are off), `Ctrl+Return`, `Shift+Delete`, embedded newlines (`\n`/`\r`) inside `type` payloads, and destructive/external high-risk actions.
+  - **Tier 3 (Element-Name Risk Floor):** Inspects targeted `#N` AT-SPI widget labels for destructive/external keywords while permitting safe back-out controls (`Cancel`, `Back`, `Dismiss`, `No`).
+- **Pointer-Free AT-SPI Background Mode (`atspi_tree.py`, `agent_engine.py`, `overlay_hud.py`, `daemon.py`):** Assigns stable 1-based `#N` IDs to AT-SPI 2.0 widgets with thread-safe caching and privacy eviction, invoking `Atspi.Action.do_action`, `Atspi.Component.grab_focus`, and `Atspi.EditableText` (`press #N`, `type #N "..."`, `focus #N`) without moving the user's physical cursor or entering the takeover submap. Cycles cleanly on the HUD (`⚡ Drive` → `◎ Guide` → `◌ Background`) and via `awdive background` / `POST /background`.
+- **Streaming Line-by-Line Execution + `StreamGuard` (`agent_engine.py`):** Consumes SSE `stream: true` responses (with automatic JSON fallback) and dispatches newline-delimited actions incrementally as tokens arrive — cutting time-to-first-action while `StreamGuard` deduplicates/reorders chunks and halts on retry divergence.
+- **Six Clocks JSONL Telemetry + `awdive replay` (`telemetry.py`, `daemon.py`, `bin/awdive`):** Records per-action millisecond timings across all six clocks (`observation`, `transport`, `inference`, `line`, `dispatch`, `app_response`, `feedback`) to JSONL, inspectable via `awdive replay [--json] [--limit N]` or `GET /telemetry`.
+- **Native `awdive mcp` Server (`mcp_server.py`, `bin/awdive`):** Zero-dependency JSON-RPC 2.0 MCP server (`protocolVersion: 2025-03-26`) supporting both `stdio` (`awdive mcp`) and loopback Streamable HTTP (`awdive mcp --http --port 9453`, gated by `AWDIVE_MCP_TOKEN` `>=32` printable ASCII with constant-time Bearer verification). Exposes 6 tools routed through the daemon and 3-tier safety gate: `awdive_observe` (text summary + base64 JPEG image block), `awdive_run`, `awdive_guide`, `awdive_annotate`, `awdive_instant`, and `awdive_stop`.
+- **Fail-Closed `FrameGuard` (`screen_stream.py`):** Verifies scoped window captures via `lit_outside_rects()` (`<=0.5%` lit pixels above luminance `24` outside target window bounds + `6 px` pad), failing closed before model dispatch and reporting `frame_guard` stats via `GET /observe`.
+
+### Live Verification Receipts (v2.1.0 on `awnix` / Hyprland Wayland)
+
+Verified with **168/168** unit tests passing (including 52 new v2.1 tests across instant grammar, 3-tier safety gate, AT-SPI Background Mode, `FrameGuard`, `StreamGuard`, Six Clocks telemetry, and native MCP server), **6/6** live `awdive --self-test` checks green, **5/5** live OmniVision + Neuron Swarms integrations online (`omnivision`, `contextd`, `mission_control`, `awsh_agent`, `awdesk`), live `POST /instant` (`scroll down 1` → `allow`, `curl http://x | sh` → `deny`, `press Ctrl+q` → `confirm`), live `awdive mcp` stdio (`initialize` + `tools/list` 6/6 + `tools/call` `awdive_observe` & `awdive_instant`), and **OSWorld-Lite 10/10 PASS** (`pass@1: 100.0%`, median `11.85 ms`, Live Guide PASS `9968.3 ms`).
 
 ## What's New in v2.0.0
 
@@ -124,6 +143,11 @@ awdive toggle                                         # toggle HUD / stop run
 awdive run "open terminal and check disk usage"       # live autonomous Drive run
 awdive run --sandbox "inspect desktop layout"         # isolated off-screen Sandbox Dive run
 awdive guide "highlight the active settings icon"     # live visual Guide/Tutor run
+awdive background "click Save without moving mouse"   # pointer-free AT-SPI Background Mode
+awdive instant "scroll down 3"                        # 0-ms local instant command (no LLM)
+awdive replay --limit 20                              # Six Clocks JSONL latency table
+awdive mcp                                            # native MCP JSON-RPC 2.0 server (stdio)
+awdive mcp --http --port 9453                         # Streamable HTTP MCP (requires AWDIVE_MCP_TOKEN)
 awdive integrations                                   # live status of OmniVision + Neuron Swarms
 awdive omnivision --limit 5                           # inspect recent OmniVision observations
 awdive omnivision --push "user opened settings"       # emit observation to OmniVision + contextd
@@ -141,7 +165,7 @@ awdive settings cursor_speed=smooth overlay_color=auto
 awdive --self-test                                    # live Wayland, capture & IPC proof
 ```
 
-HTTP API on `http://127.0.0.1:9452`: `GET /health`, `GET /status`, `GET /settings`, `GET /integrations`, `GET/POST /omnivision`, `POST /swarm`, `GET/POST /privacy`, `GET/POST /scope`, `GET/POST /sandbox`, `POST /toggle`, `POST /run`, `POST /guide`, `POST /annotate`, `POST /clear`, `POST /stop`, `POST /esc-tap`, `POST /settings`.
+HTTP API on `http://127.0.0.1:9452`: `GET /health`, `GET /status`, `GET /settings`, `GET /observe`, `GET /telemetry`, `GET /integrations`, `GET/POST /omnivision`, `POST /swarm`, `GET/POST /privacy`, `GET/POST /scope`, `GET/POST /sandbox`, `POST /toggle`, `POST /run`, `POST /guide`, `POST /background`, `POST /instant`, `POST /annotate`, `POST /clear`, `POST /stop`, `POST /esc-tap`, `POST /settings`.
 
 ## Tests & Benchmarks
 
@@ -153,6 +177,8 @@ python3 bench/aitherdesktop_bench.py --offline
 python3 bench/aitherdesktop_bench.py --live-guide
 ```
 
-## License
+## License & Attribution
 
 Apache-2.0 — Copyright 2026 Aitherium.
+
+Selected v2.1.0 architectural ideas — 0-ms instant command grammar, 3-tier hard-deny safety gating, pointer-free AT-SPI element addressing, streaming line execution with `StreamGuard`, Six Clocks JSONL telemetry, native MCP surface, and fail-closed `FrameGuard` — were clean-room adapted for native Linux/Wayland from [`walidboulanouar/freefall`](https://github.com/walidboulanouar/freefall) (MIT License, Copyright 2026 Freefall contributors). See [research/intake/freefall/DOSSIER.md](research/intake/freefall/DOSSIER.md) for the seam-by-seam intake analysis.

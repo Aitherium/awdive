@@ -2,9 +2,12 @@
 from __future__ import annotations
 
 import atexit
+import base64
+import importlib
 import inspect
 import json
 import os
+import re
 import signal
 import socket
 import threading
@@ -19,7 +22,7 @@ from . import overlay_hud as _overlay_hud
 from .overlay_hud import AnnotationOverlayWindow, AwdiveHudWindow
 from gi.repository import GLib, Gtk
 
-from .agent_engine import AwdiveEngine, probe_vision_backend
+from .agent_engine import AwdiveEngine, is_high_risk_action, probe_vision_backend
 from .config import (
     AWDIVE_CFG_PATH,
     DARKGLASS_LIVE_PATH,
@@ -28,20 +31,147 @@ from .config import (
     HTTP_PORT,
     PID_PATH,
     SOCK_PATH,
+    STATE_DIR,
     load_config,
     load_os_theme,
     save_config,
 )
 from .omnivision_neurons import OmniVisionNeuronBridge
 from .sandbox_dive import SandboxManager
+from .screen_stream import ScreenFrame
 from .voice_io import VoiceIO
 from .wayland_input import (
     enter_takeover_submap,
     get_active_window_info,
+    monitor_logical_bounds,
     reset_takeover_submap,
 )
 
 ESC_DOUBLE_TAP_WINDOW_S = 0.55
+VALID_MODES = ("drive", "guide", "background")
+
+# Minimal fallback hard-deny patterns used ONLY when safety_gate.py is not yet present.
+_FALLBACK_HARD_DENY_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
+    (
+        "remote_pipe_shell",
+        re.compile(
+            r"\b(?:curl|wget)\b[^\r\n]*?(?:\|\s*(?:[\w/.-]*/)?(?:(?:ba|z|da|k|a|c|tc)?sh|fish|eval|source)\b"
+            r"|>\s*>\(\s*(?:[\w/.-]*/)?(?:(?:ba|z|da|k)?sh|fish)\b)"
+            r"|\b(?:(?:ba|z|da|k)?sh|fish|eval|source)\b[^\r\n]*?(?:\$\(|<\(|`)\s*[^\r\n]*\b(?:curl|wget)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    ("destructive_rm_rf", re.compile(r"\brm\s+-[^\s]*r[^\s]*f|\brm\s+-[^\s]*f[^\s]*r", re.IGNORECASE)),
+    ("privileged_sudo", re.compile(r"(?:^|[;&|(\s])sudo\b", re.IGNORECASE)),
+    ("raw_disk_format", re.compile(r"\b(?:mkfs(?:\.[a-z0-9]+)?|dd\s+if=)\b", re.IGNORECASE)),
+    ("fork_bomb", re.compile(r":\(\)\s*\{")),
+    ("world_chmod_root", re.compile(r"\bchmod\s+-R\s+777\s+/")),
+)
+
+
+def _load_optional_awdive_module(mod_name: str) -> Any:
+    """Duck-type optional sibling awdive v2.1 modules without merge-order races."""
+    pkg = __package__ or "awdive"
+    try:
+        return importlib.import_module(f"{pkg}.{mod_name}")
+    except Exception:
+        return None
+
+
+def _evaluate_action_safety(
+    act: Dict[str, Any],
+    *,
+    target_element: Optional[Dict[str, Any]] = None,
+    confirmations_enabled: bool = True,
+) -> Dict[str, str]:
+    """Route an action through awdive.safety_gate (falling back cleanly if unavailable)."""
+    sg = _load_optional_awdive_module("safety_gate")
+    eval_fn = getattr(sg, "evaluate_action", None) if sg is not None else None
+    if callable(eval_fn):
+        try:
+            verdict = eval_fn(
+                act,
+                target_element=target_element,
+                confirmations_enabled=confirmations_enabled,
+            )
+            return {
+                "decision": str(getattr(verdict, "decision", "allow") or "allow").lower(),
+                "reason": str(getattr(verdict, "reason", "") or ""),
+                "rule": str(getattr(verdict, "rule", "") or ""),
+            }
+        except Exception:
+            pass
+
+    # Fallback when safety_gate module is not yet present on disk
+    act_type = str(act.get("type") or "").strip().lower()
+    if act_type in ("type", "open_app", "open"):
+        payload_txt = str(act.get("text") or act.get("app") or act.get("name") or "")
+        for rule_name, rx in _FALLBACK_HARD_DENY_PATTERNS:
+            if rx.search(payload_txt):
+                return {
+                    "decision": "deny",
+                    "reason": f"Blocked dangerous shell pattern ({rule_name})",
+                    "rule": rule_name,
+                }
+        if act_type == "type" and ("\n" in payload_txt or "\r" in payload_txt):
+            return {
+                "decision": "confirm",
+                "reason": "Typed text contains embedded newline",
+                "rule": "embedded_newline",
+            }
+    hr = is_high_risk_action(act)
+    if hr is not None:
+        return {
+            "decision": "confirm" if confirmations_enabled else "allow",
+            "reason": str(hr),
+            "rule": "high_risk_action",
+        }
+    return {"decision": "allow", "reason": "", "rule": "safe"}
+
+
+def _fallback_format_replay_table(records: List[Dict[str, Any]]) -> str:
+    """Render a clean Six Clocks Markdown table if awdive.telemetry is unavailable."""
+    if not records:
+        return "No Six Clocks telemetry records found."
+    header = "| # | Turn | Command | Obs | Net | Inf | Line | Disp | App | Fb | Total (ms) |"
+    sep = "|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|"
+    rows = [header, sep]
+    for idx, rec in enumerate(records, start=1):
+        clocks = rec.get("clocks") if isinstance(rec.get("clocks"), dict) else rec
+        def _fmt(k: str) -> str:
+            v = clocks.get(k)
+            if v is None:
+                return "-"
+            try:
+                return f"{float(v):.1f}"
+            except (TypeError, ValueError):
+                return str(v)
+        cmd_str = str(rec.get("command") or rec.get("action") or "-").replace("|", "\\|")[:42]
+        turn = rec.get("turn", "-")
+        rows.append(
+            f"| {idx} | {turn} | {cmd_str} | {_fmt('observation')} | {_fmt('transport')} | "
+            f"{_fmt('inference')} | {_fmt('line')} | {_fmt('dispatch')} | "
+            f"{_fmt('app_response')} | {_fmt('feedback')} | {_fmt('total')} |"
+        )
+    return "\n".join(rows)
+
+
+def _read_jsonl_records(path: Path) -> List[Dict[str, Any]]:
+    records: List[Dict[str, Any]] = []
+    try:
+        for line in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            s = line.strip()
+            if not s:
+                continue
+            try:
+                obj = json.loads(s)
+                if isinstance(obj, dict):
+                    records.append(obj)
+            except ValueError:
+                continue
+    except OSError:
+        return []
+    return records
 
 
 def _parse_bool(val: Any, default: bool = True) -> bool:
@@ -91,6 +221,7 @@ class AwdiveDaemon:
         self._sandbox_auto_owned = False
         self.bridge = OmniVisionNeuronBridge()
         self._last_bridge_sig: Optional[Tuple[str, bool, Any, str]] = None
+        self._last_instant_scroll: Optional[Tuple[float, float]] = None
         self.overlay: Optional[Any] = None
         self.hud: Optional[AwdiveHudWindow] = None
         self._http_server: Optional[ThreadingHTTPServer] = None
@@ -715,6 +846,402 @@ class AwdiveDaemon:
             return {"action": "sandbox", "op": "status", **res}
         return {"ok": False, "action": "sandbox", "error": f"unknown sandbox op: {op}"}
 
+    def _handle_telemetry(self, cmd: Dict[str, Any]) -> Dict[str, Any]:
+        """Return latest Six Clocks telemetry records + formatted Markdown table."""
+        tel_mod = _load_optional_awdive_module("telemetry")
+        explicit_file = str(cmd.get("file") or cmd.get("path") or "").strip()
+        runs_dir_raw = cmd.get("runs_dir")
+        runs_dir: Optional[Path] = Path(str(runs_dir_raw)).expanduser() if runs_dir_raw else None
+
+        run_path: Optional[Path] = None
+        records: List[Dict[str, Any]] = []
+
+        if explicit_file:
+            run_path = Path(explicit_file).expanduser()
+            load_file_fn = getattr(tel_mod, "load_run_file", None) if tel_mod is not None else None
+            if callable(load_file_fn):
+                try:
+                    records = list(load_file_fn(run_path))
+                except Exception:
+                    records = _read_jsonl_records(run_path)
+            else:
+                records = _read_jsonl_records(run_path)
+        else:
+            if tel_mod is not None:
+                latest_path_fn = getattr(tel_mod, "latest_run_path", None)
+                load_latest_fn = getattr(tel_mod, "load_latest_run", None)
+                if callable(latest_path_fn):
+                    try:
+                        run_path = latest_path_fn(runs_dir)
+                    except TypeError:
+                        run_path = latest_path_fn()
+                    except Exception:
+                        run_path = None
+                if callable(load_latest_fn):
+                    try:
+                        records = list(load_latest_fn(runs_dir) if runs_dir is not None else load_latest_fn())
+                    except Exception:
+                        records = []
+            else:
+                target_dir = runs_dir if runs_dir is not None else (STATE_DIR / "runs")
+                try:
+                    files = sorted(
+                        (p for p in target_dir.glob("run-*.jsonl") if p.is_file()),
+                        key=lambda p: p.stat().st_mtime,
+                        reverse=True,
+                    )
+                    if files:
+                        run_path = files[0]
+                        records = _read_jsonl_records(run_path)
+                except OSError:
+                    records = []
+
+            if not records:
+                get_last = getattr(getattr(self, "engine", None), "get_last_telemetry", None)
+                if callable(get_last):
+                    try:
+                        live_recs = get_last()
+                        if isinstance(live_recs, list):
+                            records = [r for r in live_recs if isinstance(r, dict)]
+                    except Exception:
+                        pass
+
+        raw_limit = cmd.get("limit")
+        if raw_limit is not None:
+            try:
+                lim = max(1, int(raw_limit))
+                records = records[-lim:]
+            except (TypeError, ValueError):
+                pass
+
+        fmt_fn = getattr(tel_mod, "format_replay_table", None) if tel_mod is not None else None
+        if callable(fmt_fn):
+            try:
+                table = str(fmt_fn(records))
+            except Exception:
+                table = _fallback_format_replay_table(records)
+        else:
+            table = _fallback_format_replay_table(records)
+
+        return {
+            "ok": True,
+            "action": "telemetry",
+            "run_file": str(run_path) if run_path is not None else None,
+            "count": len(records),
+            "records": records,
+            "table": table,
+        }
+
+    def _build_lightweight_frame(self) -> ScreenFrame:
+        stream = getattr(getattr(self, "engine", None), "stream", None)
+        if stream is not None and callable(getattr(stream, "get_latest", None)):
+            try:
+                latest = stream.get_latest()
+                if latest is not None:
+                    return latest
+            except Exception:
+                pass
+        try:
+            ox, oy, lw, lh, _sc = monitor_logical_bounds()
+        except Exception:
+            ox, oy, lw, lh = 0, 0, 1920, 1080
+        return ScreenFrame(
+            ts=time.time(),
+            jpeg_bytes=b"",
+            b64_jpeg="",
+            width=max(1, int(lw)),
+            height=max(1, int(lh)),
+            logical_w=max(1, int(lw)),
+            logical_h=max(1, int(lh)),
+            monitor_x=int(ox),
+            monitor_y=int(oy),
+            monitor_name="",
+            delta_score=0.0,
+            active_window=get_active_window_info() or {},
+            open_windows=[],
+            cursor_norm=(500, 500),
+            atspi_elements=[],
+            capture_backend="instant",
+        )
+
+    def _handle_instant(self, cmd: Dict[str, Any]) -> Dict[str, Any]:
+        """Run a 0-ms deterministic instant command through the safety gate without an LLM."""
+        t0 = time.monotonic()
+        command = str(cmd.get("command") or cmd.get("text") or cmd.get("goal") or "").strip()
+        if not command:
+            return {"ok": False, "action": "instant", "error": "command required"}
+
+        dry_run = _parse_bool(cmd.get("dry_run"), False)
+        confirmations_enabled = bool(getattr(self, "cfg", {}).get("require_confirm_high_risk", True))
+        active_app = str(cmd.get("active_app") or "").strip()
+        if not active_app:
+            try:
+                win = get_active_window_info() or {}
+                active_app = str(win.get("class") or win.get("initialClass") or win.get("title") or "").strip()
+            except Exception:
+                active_app = ""
+
+        ig = _load_optional_awdive_module("instant_grammar")
+        match_fn = getattr(ig, "match_instant_command", None) if ig is not None else None
+        match = None
+        if callable(match_fn):
+            try:
+                match = match_fn(
+                    command,
+                    active_app=active_app,
+                    last_scroll=getattr(self, "_last_instant_scroll", None),
+                    now=t0,
+                )
+            except Exception:
+                match = None
+
+        if match is None:
+            # Always evaluate raw text against hard-deny safety rules even if grammar didn't match
+            raw_v = _evaluate_action_safety(
+                {"type": "type", "text": command},
+                confirmations_enabled=confirmations_enabled,
+            )
+            if raw_v["decision"] == "deny":
+                bridge = self._maybe_bridge()
+                if bridge is not None:
+                    bridge.emit_neuron_pulse_async("safety", "decision_gate", 1.0, f"Denied instant: {raw_v['reason'][:90]}")
+                return {
+                    "ok": False,
+                    "action": "instant",
+                    "command": command,
+                    "matched": False,
+                    "executed": False,
+                    "decision": "deny",
+                    "verdict": "deny",
+                    "reason": raw_v["reason"],
+                    "rule": raw_v["rule"],
+                    "latency_ms": round((time.monotonic() - t0) * 1000.0, 2),
+                }
+            return {
+                "ok": False,
+                "action": "instant",
+                "command": command,
+                "matched": False,
+                "executed": False,
+                "decision": "unmatched",
+                "verdict": "unmatched",
+                "error": (
+                    "instant_grammar module not installed"
+                    if not callable(match_fn)
+                    else "not an instant command; use run/guide for LLM tasks"
+                ),
+                "latency_ms": round((time.monotonic() - t0) * 1000.0, 2),
+            }
+
+        actions = list(getattr(match, "actions", None) or [])
+        summary = str(getattr(match, "summary", "") or command)
+
+        # Gate every matched action before executing anything
+        for act in actions:
+            if not isinstance(act, dict):
+                continue
+            verdict = _evaluate_action_safety(act, confirmations_enabled=confirmations_enabled)
+            dec = verdict["decision"]
+            if dec == "deny":
+                bridge = self._maybe_bridge()
+                if bridge is not None:
+                    bridge.emit_neuron_pulse_async("safety", "decision_gate", 1.0, f"Denied instant: {verdict['reason'][:90]}")
+                return {
+                    "ok": False,
+                    "action": "instant",
+                    "command": command,
+                    "matched": True,
+                    "executed": False,
+                    "decision": "deny",
+                    "verdict": "deny",
+                    "reason": verdict["reason"],
+                    "rule": verdict["rule"],
+                    "summary": summary,
+                    "actions": actions,
+                    "latency_ms": round((time.monotonic() - t0) * 1000.0, 2),
+                }
+            if dec == "confirm":
+                return {
+                    "ok": False,
+                    "action": "instant",
+                    "command": command,
+                    "matched": True,
+                    "executed": False,
+                    "decision": "confirm",
+                    "verdict": "confirm",
+                    "needs_confirmation": True,
+                    "reason": verdict["reason"],
+                    "rule": verdict["rule"],
+                    "summary": summary,
+                    "actions": actions,
+                    "latency_ms": round((time.monotonic() - t0) * 1000.0, 2),
+                }
+
+        if dry_run:
+            return {
+                "ok": True,
+                "action": "instant",
+                "command": command,
+                "matched": True,
+                "executed": False,
+                "dry_run": True,
+                "decision": "allow",
+                "verdict": "allow",
+                "summary": summary,
+                "actions": actions,
+                "latency_ms": round((time.monotonic() - t0) * 1000.0, 2),
+            }
+
+        results: List[str] = []
+        eng = getattr(self, "engine", None)
+        exec_fn = getattr(eng, "_exec_action", None) if eng is not None else None
+        if callable(exec_fn):
+            frame = self._build_lightweight_frame()
+            for act in actions:
+                if not isinstance(act, dict):
+                    continue
+                try:
+                    res_tuple = exec_fn(act, frame)
+                    desc = res_tuple[0] if isinstance(res_tuple, tuple) else str(res_tuple)
+                    results.append(str(desc))
+                except Exception as exc:
+                    return {
+                        "ok": False,
+                        "action": "instant",
+                        "command": command,
+                        "matched": True,
+                        "executed": False,
+                        "decision": "allow",
+                        "verdict": "allow",
+                        "summary": summary,
+                        "actions": actions,
+                        "error": str(exc),
+                        "latency_ms": round((time.monotonic() - t0) * 1000.0, 2),
+                    }
+        else:
+            results = [summary]
+
+        if bool(getattr(match, "is_scroll", False)):
+            try:
+                self._last_instant_scroll = (time.monotonic(), float(getattr(match, "scroll_dy", 0.0)))
+            except (TypeError, ValueError):
+                pass
+
+        bridge = self._maybe_bridge()
+        if bridge is not None:
+            bridge.emit_neuron_pulse_async("motor", "skill_adapter", 0.75, f"Instant: {summary[:90]}")
+
+        return {
+            "ok": True,
+            "action": "instant",
+            "command": command,
+            "matched": True,
+            "executed": True,
+            "decision": "allow",
+            "verdict": "allow",
+            "summary": summary,
+            "actions": actions,
+            "results": results,
+            "latency_ms": round((time.monotonic() - t0) * 1000.0, 2),
+        }
+
+    def _handle_observe(self, cmd: Dict[str, Any]) -> Dict[str, Any]:
+        """Return latest screen frame JPEG b64 + AT-SPI #N elements + active window + status."""
+        include_image = _parse_bool(cmd.get("include_image"), True)
+        fresh = _parse_bool(cmd.get("fresh"), False)
+        try:
+            max_elements = max(0, min(200, int(cmd.get("max_elements", 50))))
+        except (TypeError, ValueError):
+            max_elements = 50
+
+        eng = getattr(self, "engine", None)
+        stream = getattr(eng, "stream", None) if eng is not None else None
+        frame = None
+        if stream is not None:
+            if not fresh and callable(getattr(stream, "get_latest", None)):
+                try:
+                    frame = stream.get_latest()
+                except Exception:
+                    frame = None
+            if frame is None and callable(getattr(stream, "capture_once", None)):
+                try:
+                    frame = stream.capture_once()
+                except Exception:
+                    frame = None
+
+        b64_jpeg = ""
+        frame_meta: Dict[str, Any] = {}
+        active_window: Dict[str, Any] = {}
+        raw_elements: List[Any] = []
+
+        if frame is not None:
+            if include_image:
+                b64_jpeg = str(getattr(frame, "b64_jpeg", "") or "")
+                if not b64_jpeg:
+                    raw_jpg = getattr(frame, "jpeg_bytes", b"")
+                    if raw_jpg:
+                        b64_jpeg = base64.b64encode(raw_jpg).decode("ascii")
+            aw = getattr(frame, "active_window", None)
+            if isinstance(aw, dict):
+                active_window = dict(aw)
+            el_list = getattr(frame, "atspi_elements", None)
+            if isinstance(el_list, list):
+                raw_elements = el_list
+            frame_meta = {
+                "ts": getattr(frame, "ts", None),
+                "width": getattr(frame, "width", 0),
+                "height": getattr(frame, "height", 0),
+                "logical_w": getattr(frame, "logical_w", 0),
+                "logical_h": getattr(frame, "logical_h", 0),
+                "monitor_x": getattr(frame, "monitor_x", 0),
+                "monitor_y": getattr(frame, "monitor_y", 0),
+                "monitor_name": getattr(frame, "monitor_name", ""),
+                "delta_score": getattr(frame, "delta_score", 0.0),
+                "capture_backend": getattr(frame, "capture_backend", ""),
+                "privacy_masked_count": getattr(frame, "privacy_masked_count", 0),
+                "scoped_window": getattr(frame, "scoped_window", ""),
+                "cursor_norm": getattr(frame, "cursor_norm", None),
+                "dirty_pct": getattr(frame, "dirty_pct", 0.0),
+            }
+
+        if not active_window:
+            try:
+                active_window = get_active_window_info() or {}
+            except Exception:
+                active_window = {}
+
+        elements: List[Dict[str, Any]] = []
+        for idx, el in enumerate(raw_elements[:max_elements], start=1):
+            if isinstance(el, dict):
+                item = dict(el)
+                item.setdefault("id", idx)
+                item.setdefault("ref", f"#{idx}")
+                elements.append(item)
+
+        status_info: Dict[str, Any] = {}
+        if eng is not None and callable(getattr(eng, "get_status", None)):
+            try:
+                st = eng.get_status()
+                if isinstance(st, dict):
+                    status_info = dict(st)
+            except Exception:
+                pass
+        status_info.setdefault("mode", str(getattr(self, "cfg", {}).get("mode") or "drive"))
+        status_info["submap_active"] = self.submap_active
+        status_info["sandbox_active"] = self._is_sandbox_active()
+        status_info["version"] = __version__
+
+        return {
+            "ok": True,
+            "action": "observe",
+            "b64_jpeg": b64_jpeg if include_image else "",
+            "frame": frame_meta,
+            "active_window": active_window,
+            "atspi_elements": elements,
+            "element_count": len(elements),
+            "status": status_info,
+        }
+
     def dispatch_command(self, cmd: Dict[str, Any]) -> Dict[str, Any]:
         action = str(cmd.get("action") or "status").strip().lower()
 
@@ -817,6 +1344,15 @@ class AwdiveDaemon:
         if action == "sandbox":
             return self._handle_sandbox(cmd)
 
+        if action in ("telemetry", "replay"):
+            return self._handle_telemetry(cmd)
+
+        if action == "instant":
+            return self._handle_instant(cmd)
+
+        if action == "observe":
+            return self._handle_observe(cmd)
+
         if action == "toggle":
             def _do() -> bool:
                 if not self.hud:
@@ -840,7 +1376,7 @@ class AwdiveDaemon:
         if action == "show":
             mode = cmd.get("mode")
             def _do_show() -> bool:
-                if mode in ("drive", "guide"):
+                if mode in VALID_MODES:
                     self._handle_settings_change({"mode": mode})
                 if self.hud:
                     self.hud.show_and_focus()
@@ -852,15 +1388,36 @@ class AwdiveDaemon:
             GLib.idle_add(lambda: (self.hud.hide() if self.hud else None, False)[1])
             return {"ok": True, "action": "hide"}
 
-        if action in ("run", "guide"):
+        if action in ("run", "guide", "background"):
             goal = str(cmd.get("goal") or cmd.get("prompt") or "").strip()
-            mode = "guide" if action == "guide" else str(cmd.get("mode") or "drive")
+            if action == "guide":
+                mode = "guide"
+            elif action == "background":
+                mode = "background"
+            else:
+                mode = str(cmd.get("mode") or "drive").strip().lower()
+            if mode not in ("drive", "guide", "background", "dry-run"):
+                return {"ok": False, "action": action, "error": f"invalid mode: {mode}"}
             use_sandbox = _parse_bool(cmd.get("sandbox"), False)
+            if mode != "drive":
+                # Guarantee pointer-free modes (background, guide, dry-run) never hold takeover submap
+                self._reset_drive_submap()
             if not goal:
-                GLib.idle_add(lambda: (self._handle_settings_change({"mode": mode}), self.hud.show_and_focus() if self.hud else None, False)[2])
-                return {"ok": True, "action": action, "hud": "opened"}
+                persisted_mode = mode if mode in VALID_MODES else str(self.cfg.get("mode") or "drive")
+                GLib.idle_add(lambda: (self._handle_settings_change({"mode": persisted_mode}), self.hud.show_and_focus() if self.hud else None, False)[2])
+                return {"ok": True, "action": action, "mode": persisted_mode, "hud": "opened"}
+            if mode == "dry-run" and not use_sandbox:
+                return {
+                    "ok": True,
+                    "action": action,
+                    "mode": "dry-run",
+                    "goal": goal,
+                    "dry_run": True,
+                    "executed": False,
+                    "submap_active": self.submap_active,
+                }
             if use_sandbox:
-                dry_run = _parse_bool(cmd.get("dry_run"), False)
+                dry_run = _parse_bool(cmd.get("dry_run"), False) or (mode == "dry-run")
                 sb_res = self._get_sandbox().start(
                     goal=goal,
                     backend=cmd.get("sandbox_backend") or cmd.get("backend"),
@@ -913,7 +1470,16 @@ class AwdiveDaemon:
 
         if action == "stop":
             self._handle_stop()
-            return {"ok": True, "action": "stop", "submap_reset": True}
+            cleared = False
+            if _parse_bool(cmd.get("clear_annotations"), False):
+                self._ui_call(self._handle_clear_annotations)
+                cleared = True
+            return {
+                "ok": True,
+                "action": "stop",
+                "submap_reset": True,
+                "annotations_cleared": cleared,
+            }
 
         if action == "voice":
             self._ui_call(lambda: (self.hud.present() if self.hud else None, self._handle_mic_toggle()))
@@ -946,7 +1512,17 @@ class AwdiveDaemon:
                     break
                 try:
                     conn.settimeout(2.0)
-                    raw = conn.recv(65536).decode("utf-8", errors="ignore").strip()
+                    chunks: List[bytes] = []
+                    total = 0
+                    while total < 1048576:
+                        buf = conn.recv(65536)
+                        if not buf:
+                            break
+                        chunks.append(buf)
+                        total += len(buf)
+                        if b"\n" in buf:
+                            break
+                    raw = b"".join(chunks).decode("utf-8", errors="ignore").strip()
                     if not raw:
                         resp = {"ok": False, "error": "empty"}
                     elif raw.startswith("{"):
@@ -1004,6 +1580,30 @@ class AwdiveDaemon:
                     self._send(200, daemon.dispatch_command({"action": "scope"}))
                 elif p == "/integrations":
                     self._send(200, daemon.dispatch_command({"action": "integrations"}))
+                elif p == "/telemetry":
+                    qs = urllib.parse.parse_qs(query)
+                    tel_cmd: Dict[str, Any] = {"action": "telemetry"}
+                    if qs.get("file"):
+                        tel_cmd["file"] = qs["file"][0]
+                    if qs.get("limit"):
+                        try:
+                            tel_cmd["limit"] = int(qs["limit"][0])
+                        except ValueError:
+                            pass
+                    self._send(200, daemon.dispatch_command(tel_cmd))
+                elif p == "/observe":
+                    qs = urllib.parse.parse_qs(query)
+                    obs_cmd: Dict[str, Any] = {"action": "observe"}
+                    if qs.get("include_image"):
+                        obs_cmd["include_image"] = _parse_bool(qs["include_image"][0], True)
+                    if qs.get("fresh"):
+                        obs_cmd["fresh"] = _parse_bool(qs["fresh"][0], False)
+                    if qs.get("max_elements"):
+                        try:
+                            obs_cmd["max_elements"] = int(qs["max_elements"][0])
+                        except ValueError:
+                            pass
+                    self._send(200, daemon.dispatch_command(obs_cmd))
                 elif p == "/omnivision":
                     qs = urllib.parse.parse_qs(query)
                     raw_lim = (qs.get("limit") or ["5"])[0]
@@ -1041,6 +1641,10 @@ class AwdiveDaemon:
                     data["push"] = True
                 elif p == "swarm":
                     data["action"] = "swarm"
+                elif p == "instant":
+                    data["action"] = "instant"
+                elif p == "background":
+                    data["action"] = "background"
                 else:
                     action = p or str(data.get("action") or "status")
                     if action == "settings" and "updates" not in data:

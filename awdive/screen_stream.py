@@ -1,4 +1,8 @@
-"""Continuous live screen frame stream, fast Wayland screencopy, privacy shield, and AT-SPI fusion."""
+"""Continuous live screen frame stream, fast Wayland screencopy, privacy shield, FrameGuard, and AT-SPI fusion.
+
+Attribution (MIT License): Fail-closed FrameGuard (`lit_outside_rects`) is a
+clean-room Python adaptation inspired by walidboulanouar/freefall (MIT License).
+"""
 from __future__ import annotations
 
 import array
@@ -15,12 +19,12 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 from PIL import Image, ImageDraw
 
-from .atspi_tree import collect_atspi_elements
+from .atspi_tree import collect_atspi_elements, evict_element_ids
 from .dirty_tiles import DEFAULT_DIFF_THRESHOLD, DEFAULT_MAX_CROPS, DirtyTileTracker
 from .wayland_input import get_cursor_pos, get_focused_monitor, hypr_env, hyprctl, monitor_logical_bounds
 
@@ -268,6 +272,222 @@ def crop_image_to_window(
     return (im.crop((px1, py1, px2, py2)), (cx1, cy1, cw, ch))
 
 
+FRAME_GUARD_LIT_THRESHOLD: int = 24
+FRAME_GUARD_DEFAULT_LIMIT: float = 0.005
+FRAME_GUARD_DEFAULT_PAD: int = 6
+
+
+def _normalize_allowed_rects(rects: Sequence[Sequence[Any]]) -> List[Tuple[int, int, int, int]]:
+    """Validate and coerce window rects to positive-area (x, y, w, h) tuples."""
+    clean: List[Tuple[int, int, int, int]] = []
+    for r in rects:
+        if not isinstance(r, (list, tuple)) or len(r) < 4:
+            continue
+        try:
+            x, y, w, h = int(r[0]), int(r[1]), int(r[2]), int(r[3])
+        except (TypeError, ValueError):
+            continue
+        if w > 0 and h > 0:
+            clean.append((x, y, w, h))
+    return clean
+
+
+def lit_outside_rects(
+    image_or_jpeg: Union[Image.Image, bytes, bytearray],
+    rects: Sequence[Sequence[Any]],
+    *,
+    pad: int = FRAME_GUARD_DEFAULT_PAD,
+    lit_threshold: int = FRAME_GUARD_LIT_THRESHOLD,
+) -> float:
+    """Return fraction of lit pixels (luminance > lit_threshold) outside allowed window rects.
+
+    Clean-room adaptation inspired by walidboulanouar/freefall (MIT License).
+    Each rect is ``(x, y, w, h)`` in frame pixel coordinates and grown by ``pad``
+    pixels on every edge to tolerate JPEG block bleed. Fails closed (returns 1.0)
+    if no valid rects are provided. Returns 0.0 when allowed rects cover the
+    entire frame.
+    """
+    valid_rects = _normalize_allowed_rects(rects)
+    if not valid_rects:
+        return 1.0
+
+    if isinstance(image_or_jpeg, Image.Image):
+        gray = image_or_jpeg.convert("L")
+    elif isinstance(image_or_jpeg, (bytes, bytearray)):
+        if not image_or_jpeg:
+            return 1.0
+        with Image.open(io.BytesIO(image_or_jpeg)) as im:
+            gray = im.convert("L")
+    else:
+        return 1.0
+
+    if gray.width <= 0 or gray.height <= 0:
+        return 1.0
+
+    pad_px = max(0, int(pad))
+    keep = Image.new("L", gray.size, 255)
+    draw = ImageDraw.Draw(keep)
+    for x, y, w, h in valid_rects:
+        draw.rectangle((x - pad_px, y - pad_px, x + w + pad_px, y + h + pad_px), fill=0)
+
+    outside_mask = np.asarray(keep, dtype=np.uint8) == 255
+    outside_count = int(outside_mask.sum())
+    if outside_count == 0:
+        return 0.0
+
+    lit_mask = np.asarray(gray, dtype=np.uint8) > int(lit_threshold)
+    lit_outside = int((lit_mask & outside_mask).sum())
+    return float(lit_outside) / float(outside_count)
+
+
+class FrameGuard:
+    """Fail-closed pixel leak verifier for window-scoped frames.
+
+    Verifies that at most ``limit`` (default 0.5% = 0.005) of pixels outside
+    known allowed window rects have grayscale luminance > ``lit_threshold`` (24)
+    after growing each allowed rect by ``pad`` px (6). Once tripped, refuses
+    subsequent frames until ``reset()`` is called (e.g. on scope change).
+    """
+
+    def __init__(
+        self,
+        *,
+        limit: float = FRAME_GUARD_DEFAULT_LIMIT,
+        lit_threshold: int = FRAME_GUARD_LIT_THRESHOLD,
+        pad: int = FRAME_GUARD_DEFAULT_PAD,
+        fail_closed_on_trip: bool = True,
+    ) -> None:
+        self._lock = threading.Lock()
+        self.limit: float = max(0.0, float(limit))
+        self.lit_threshold: int = int(lit_threshold)
+        self.pad: int = max(0, int(pad))
+        self.fail_closed_on_trip: bool = bool(fail_closed_on_trip)
+        self.passed: int = 0
+        self.blocked: int = 0
+        self.worst_leak_frac: float = 0.0
+        self.tripped: bool = False
+        self.trip_reason: Optional[str] = None
+
+    def verify(
+        self,
+        image_or_jpeg: Union[Image.Image, bytes, bytearray],
+        allowed_rects: Sequence[Sequence[Any]],
+    ) -> Tuple[bool, float]:
+        """Verify frame against allowed window rects; returns (passed, leak_frac)."""
+        with self._lock:
+            if self.tripped and self.fail_closed_on_trip:
+                self.blocked += 1
+                return (False, self.worst_leak_frac)
+
+        valid_rects = _normalize_allowed_rects(allowed_rects)
+        if not valid_rects:
+            with self._lock:
+                self.blocked += 1
+                self.worst_leak_frac = max(self.worst_leak_frac, 1.0)
+                self.tripped = True
+                self.trip_reason = "no allowed window rects (fail-closed)"
+            return (False, 1.0)
+
+        try:
+            frac = lit_outside_rects(
+                image_or_jpeg,
+                valid_rects,
+                pad=self.pad,
+                lit_threshold=self.lit_threshold,
+            )
+        except Exception as exc:
+            with self._lock:
+                self.blocked += 1
+                self.worst_leak_frac = max(self.worst_leak_frac, 1.0)
+                self.tripped = True
+                self.trip_reason = f"frame decode error (fail-closed): {exc}"
+            return (False, 1.0)
+
+        with self._lock:
+            self.worst_leak_frac = max(self.worst_leak_frac, frac)
+            if frac <= self.limit:
+                self.passed += 1
+                return (True, frac)
+            self.blocked += 1
+            self.tripped = True
+            self.trip_reason = (
+                f"frame leaked {frac:.2%} lit pixels outside allowed window rects "
+                f"(limit {self.limit:.2%})"
+            )
+            return (False, frac)
+
+    def check(
+        self,
+        image_or_jpeg: Union[Image.Image, bytes, bytearray],
+        allowed_rects: Sequence[Sequence[Any]],
+    ) -> bool:
+        """Return True iff frame passes the fail-closed leak check."""
+        ok, _ = self.verify(image_or_jpeg, allowed_rects)
+        return ok
+
+    __call__ = check
+
+    def reset(self, *, clear_stats: bool = False) -> None:
+        """Clear trip latch (e.g. when scope changes); optionally clear counters."""
+        with self._lock:
+            self.tripped = False
+            self.trip_reason = None
+            if clear_stats:
+                self.passed = 0
+                self.blocked = 0
+                self.worst_leak_frac = 0.0
+
+    def stats(self) -> Dict[str, Any]:
+        """Return JSON-serializable FrameGuard telemetry dict."""
+        with self._lock:
+            return {
+                "passed": self.passed,
+                "blocked": self.blocked,
+                "worst_leak_frac": round(self.worst_leak_frac, 6),
+                "tripped": self.tripped,
+                "trip_reason": self.trip_reason,
+                "limit": self.limit,
+                "lit_threshold": self.lit_threshold,
+                "pad": self.pad,
+            }
+
+
+def _compute_scoped_allowed_rects(
+    scoped_win: Dict[str, Any],
+    *,
+    monitor_bounds: Tuple[int, int, int, int],
+    frame_bounds: Tuple[int, int, int, int],
+    frame_size: Tuple[int, int],
+) -> List[Tuple[int, int, int, int]]:
+    """Map a scoped Hyprland window rect into encoded frame pixel coordinates."""
+    ox, oy, lw, lh = monitor_bounds
+    fx, fy, fw, fh = frame_bounds
+    pw, ph = frame_size
+    if lw <= 0 or lh <= 0 or fw <= 0 or fh <= 0 or pw <= 0 or ph <= 0:
+        return []
+    at = scoped_win.get("at")
+    sz = scoped_win.get("size")
+    if not isinstance(at, (list, tuple)) or not isinstance(sz, (list, tuple)) or len(at) < 2 or len(sz) < 2:
+        return []
+    wx, wy = int(at[0]), int(at[1])
+    ww, wh = int(sz[0]), int(sz[1])
+    cx1 = max(ox, wx)
+    cy1 = max(oy, wy)
+    cx2 = min(ox + lw, wx + ww)
+    cy2 = min(oy + lh, wy + wh)
+    if cx2 <= cx1 or cy2 <= cy1:
+        return []
+    sx = pw / float(fw)
+    sy = ph / float(fh)
+    ax1 = max(0, min(pw, int(round((cx1 - fx) * sx))))
+    ay1 = max(0, min(ph, int(round((cy1 - fy) * sy))))
+    ax2 = max(0, min(pw, int(round((cx2 - fx) * sx))))
+    ay2 = max(0, min(ph, int(round((cy2 - fy) * sy))))
+    if ax2 <= ax1 or ay2 <= ay1:
+        return []
+    return [(ax1, ay1, ax2 - ax1, ay2 - ay1)]
+
+
 def _filter_atspi_against_privacy(
     elements: List[Dict[str, Any]],
     privacy_rects: List[Tuple[int, int, int, int]],
@@ -280,12 +500,19 @@ def _filter_atspi_against_privacy(
     if rw <= 0 or rh <= 0:
         return elements
     filtered: List[Dict[str, Any]] = []
+    evicted_ids: List[int] = []
     for el in elements:
         cx = rx + (float(el.get("x", 0)) + float(el.get("w", 0)) * 0.5) * rw / 1000.0
         cy = ry + (float(el.get("y", 0)) + float(el.get("h", 0)) * 0.5) * rh / 1000.0
         blocked = any(px <= cx <= px + pw and py <= cy <= py + ph for px, py, pw, ph in privacy_rects)
-        if not blocked:
+        if blocked:
+            el_id = el.get("id")
+            if isinstance(el_id, int) and not isinstance(el_id, bool):
+                evicted_ids.append(el_id)
+        else:
             filtered.append(el)
+    if evicted_ids:
+        evict_element_ids(evicted_ids)
     return filtered
 
 
@@ -694,7 +921,13 @@ class LiveScreenStream:
         self._last_dirty_pct = 100.0
         self._last_dirty_rect_count = 0
         self._last_dirty_ms = 0.0
+        self._frame_guard = FrameGuard()
         self._screencopy = WaylandScreencopyClient()
+
+    @property
+    def frame_guard(self) -> FrameGuard:
+        """Expose the fail-closed FrameGuard instance for inspection or tuning."""
+        return self._frame_guard
 
     @staticmethod
     def _normalize_scope(window_class_or_none: Optional[str]) -> Optional[str]:
@@ -712,6 +945,7 @@ class LiveScreenStream:
         with self._dirty_lock:
             self._dirty_tracker.reset()
             self._last_frame_key = None
+        self._frame_guard.reset()
         return val
 
     def set_privacy_mask(self, enabled: bool) -> bool:
@@ -750,6 +984,7 @@ class LiveScreenStream:
             with self._dirty_lock:
                 self._dirty_tracker.reset()
                 self._last_frame_key = None
+            self._frame_guard.reset()
 
     def _capture_raw_image(self, mon_name: str, quality: int) -> Tuple[Optional[Image.Image], str, float]:
         """Capture monitor pixels via zwlr_screencopy_manager_v1, falling back to grim."""
@@ -860,6 +1095,7 @@ class LiveScreenStream:
                     )
 
             # 2) Optional window-scoped crop
+            scoped_win: Optional[Dict[str, Any]] = None
             if scope_target:
                 scoped_win = resolve_scope_window(
                     scope_target,
@@ -886,6 +1122,18 @@ class LiveScreenStream:
             out = io.BytesIO()
             im_scaled.save(out, format="JPEG", quality=quality, optimize=False)
             scaled_jpg = out.getvalue()
+
+            # 2b) Fail-closed FrameGuard verification when scope_window is active and allowed rects are known
+            if scope_target and scoped_win is not None:
+                allowed_rects = _compute_scoped_allowed_rects(
+                    scoped_win,
+                    monitor_bounds=monitor_bounds,
+                    frame_bounds=(eff_ox, eff_oy, eff_lw, eff_lh),
+                    frame_size=(w, h),
+                )
+                guard_ok, _leak_frac = self._frame_guard.verify(scaled_jpg, allowed_rects)
+                if not guard_ok:
+                    return None
 
             # Compute fast perceptual dirty tiles on 128x80 grayscale thumbnail + 32-aligned hi-res crops
             frame_key = (mon_name, matched_scope_name)
@@ -1015,4 +1263,5 @@ class LiveScreenStream:
                 "scope_window": self._scope_window,
                 "atspi_count": self._last_atspi_count,
                 "atspi_ms": self._last_atspi_ms,
+                "frame_guard": self._frame_guard.stats(),
             }
