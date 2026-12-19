@@ -56,6 +56,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
 
 OVERLAY_COLOR_PRESETS: Dict[str, Tuple[str, str]] = {
     "auto": ("Auto (OS Theme)", ""),
+    "hearth": ("Hearth Amber", "#f4a261"),
     "uprize": ("UprizeOS Emerald", "#10b981"),
     "aither": ("AitherOS Cyan", "#00e5ff"),
     "amber": ("Solar Amber", "#f59e0b"),
@@ -157,32 +158,56 @@ def load_os_theme(
             dc = json.loads(desktop_path.read_text(encoding="utf-8", errors="ignore"))
             if isinstance(dc, dict):
                 shell = str(dc.get("ui_shell") or "aitheros").strip().lower()
-                if shell not in ("uprizeos", "aitheros"):
+                if shell in ("hearth-family", "aither-hearth", "family", "seed"):
+                    shell = "hearth"
+                elif shell not in ("hearth", "uprizeos", "aitheros"):
                     shell = "aitheros"
                 theme["ui_shell"] = shell
 
                 lm = str(dc.get("layout_mode") or "").strip().lower()
                 mods = dc.get("modules") if isinstance(dc.get("modules"), dict) else {}
-                is_zen = lm in ("minimal", "zen") or (
-                    not lm
-                    and isinstance(mods, dict)
-                    and not mods.get("left_rail", True)
-                    and not mods.get("mmo_hotbar", True)
-                )
+                if shell == "hearth":
+                    is_zen = lm in ("minimal", "zen")
+                else:
+                    is_zen = lm in ("minimal", "zen") or (
+                        not lm
+                        and isinstance(mods, dict)
+                        and not mods.get("left_rail", True)
+                        and not mods.get("mmo_hotbar", True)
+                    )
                 theme["layout_mode"] = "zen" if is_zen else "command"
 
-                if shell == "uprizeos":
-                    if theme.get("preset") == "aitheros":
+                if shell == "hearth":
+                    cur_preset = str(theme.get("preset") or "").lower()
+                    if cur_preset != "hearth":
+                        theme["preset"] = "hearth"
+                        theme["bg_deep"] = "#050404"
+                        theme["bg_base"] = "#0a0807"
+                        theme["bg_surface"] = "#120e0c"
+                        theme["bg_elevated"] = "#1b1512"
+                        theme["accent"] = "#f4a261"
+                        theme["accent_alt"] = "#e07a5f"
+                        theme["warn"] = "#ffcf5c"
+                        theme["border"] = "#2a1f1a"
+                    theme["brand_name"] = "Zen · Hearth" if is_zen else "Hearth"
+                    theme["kicker_brand"] = "ZEN · HEARTH" if is_zen else "HEARTH"
+                    theme["kicker_glyph"] = "✦" if is_zen else "✿"
+                elif shell == "uprizeos":
+                    if str(theme.get("preset") or "").lower() in ("aitheros", "hearth", ""):
                         theme["preset"] = "uprizeos"
+                        theme["bg_deep"] = "#080a0c"
+                        theme["bg_base"] = "#0e1115"
                         theme["accent"] = "#10b981"
                         theme["accent_alt"] = "#f97316"
                     theme["brand_name"] = "Zen · UprizeOS" if is_zen else "UprizeOS"
                     theme["kicker_brand"] = "ZEN · UPRIZEOS" if is_zen else "UPRIZEOS"
                     theme["kicker_glyph"] = "✦" if is_zen else "▲"
                 else:
-                    # Guard against stale uprizeos darkglass-live.json after switching back to AitherOS/Zen
-                    if str(theme.get("preset") or "").lower() == "uprizeos":
+                    # Guard against stale uprizeos/hearth darkglass-live.json after switching back to AitherOS/Zen
+                    if str(theme.get("preset") or "").lower() in ("uprizeos", "hearth"):
                         theme["preset"] = "aitheros"
+                        theme["bg_deep"] = "#080a0c"
+                        theme["bg_base"] = "#0e1115"
                         theme["accent"] = "#00e5ff"
                         theme["accent_alt"] = "#38bdf8"
                     if is_zen:
@@ -190,7 +215,9 @@ def load_os_theme(
                         theme["kicker_brand"] = "ZEN"
                         theme["kicker_glyph"] = "✦"
                     else:
-                        if str(theme.get("kicker_brand") or "").upper() in ("", "UPRIZEOS", "ZEN", "ZEN · UPRIZEOS"):
+                        if str(theme.get("kicker_brand") or "").upper() in (
+                            "", "UPRIZEOS", "HEARTH", "ZEN", "ZEN · UPRIZEOS", "ZEN · HEARTH"
+                        ):
                             theme["brand_name"] = "AitherOS"
                             theme["kicker_brand"] = "AITHEROS"
                             theme["kicker_glyph"] = "◆"

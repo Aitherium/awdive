@@ -492,9 +492,28 @@ class AwdiveDaemon:
             dc_mt = 0.0
         return (dg_mt, dc_mt)
 
-    def _reload_os_theme(self) -> Dict[str, Any]:
+    def _reload_os_theme(self, overrides: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         self._theme_mtime = self._current_theme_mtime()
-        self.theme = load_os_theme(self.cfg)
+        theme = load_os_theme(self.cfg)
+        if isinstance(overrides, dict):
+            from .config import hex_to_rgb01 as _hex_to_rgb01
+            for k in (
+                "preset", "ui_shell", "layout_mode", "brand_name",
+                "kicker_brand", "kicker_glyph", "bg_deep", "bg_base",
+                "bg_surface", "bg_elevated", "fg", "fg_dim", "muted",
+                "accent", "accent_alt", "good", "warn", "urgent", "border",
+            ):
+                val = overrides.get(k)
+                if isinstance(val, str) and val.strip():
+                    theme[k] = val.strip()
+            theme["accent_rgb"] = _hex_to_rgb01(str(theme.get("accent") or "#00e5ff"))
+            theme["accent_alt_rgb"] = _hex_to_rgb01(
+                str(theme.get("accent_alt") or theme.get("accent") or "#38bdf8"),
+                theme["accent_rgb"],
+            )
+            theme["warn_rgb"] = _hex_to_rgb01(str(theme.get("warn") or "#f59e0b"), (0.96, 0.62, 0.04))
+            theme["urgent_rgb"] = _hex_to_rgb01(str(theme.get("urgent") or "#fb7185"), (0.98, 0.44, 0.52))
+        self.theme = theme
         theme_snap = dict(self.theme)
         cfg_snap = dict(self.cfg)
 
@@ -1397,13 +1416,23 @@ class AwdiveDaemon:
                 "version": __version__,
                 "port": HTTP_PORT,
                 "uptime_s": round(time.time() - self._started_at, 1),
+                "phase": st.get("phase", "idle"),
+                "mode": st.get("mode", self.cfg.get("mode", "drive")),
+                "step": int(st.get("step") or 0),
+                "goal": str(st.get("goal") or ""),
+                "status_text": str(st.get("status_text") or ""),
+                "active": bool(st.get("active")),
+                "paused_takeover": bool(st.get("paused_takeover")),
+                "hud_visible": bool(self.hud and self.hud.get_visible()),
                 "os_preset": self.theme.get("preset"),
                 "os_brand": self.theme.get("brand_name"),
                 "ui_shell": self.theme.get("ui_shell", "aitheros"),
                 "layout_mode": self.theme.get("layout_mode", "command"),
                 "kicker_brand": self.theme.get("kicker_brand", "AITHEROS"),
                 "kicker_glyph": self.theme.get("kicker_glyph", "◆"),
+                "bg_deep": self.theme.get("bg_deep", "#080a0c"),
                 "accent": self.theme.get("accent"),
+                "accent_alt": self.theme.get("accent_alt"),
                 "vision_url": st.get("vision_url"),
                 "vision_model": st.get("vision_model"),
                 "privacy_mask": bool(self.cfg.get("privacy_mask", True)),
@@ -1465,7 +1494,7 @@ class AwdiveDaemon:
             return {"action": "pulse", **res}
 
         if action in ("sync-theme", "sync_theme", "reload-theme", "reload_theme"):
-            t = self._reload_os_theme()
+            t = self._reload_os_theme(overrides=cmd)
             return {
                 "ok": True,
                 "action": "sync-theme",
@@ -1475,7 +1504,9 @@ class AwdiveDaemon:
                 "layout_mode": t.get("layout_mode", "command"),
                 "kicker_brand": t.get("kicker_brand", "AITHEROS"),
                 "kicker_glyph": t.get("kicker_glyph", "◆"),
+                "bg_deep": t.get("bg_deep", "#080a0c"),
                 "accent": t.get("accent"),
+                "accent_alt": t.get("accent_alt"),
             }
 
         if action in ("esc-tap", "esc_tap"):
@@ -1537,9 +1568,11 @@ class AwdiveDaemon:
             GLib.idle_add(lambda: (self.hud.hide() if self.hud else None, False)[1])
             return {"ok": True, "action": "hide", "listening": False}
 
-        if action in ("run", "guide", "background"):
+        if action in ("run", "drive", "guide", "background"):
             goal = str(cmd.get("goal") or cmd.get("prompt") or "").strip()
-            if action == "guide":
+            if action == "drive":
+                mode = "drive"
+            elif action == "guide":
                 mode = "guide"
             elif action == "background":
                 mode = "background"

@@ -52,12 +52,18 @@ def next_hud_mode(current: Optional[str]) -> str:
 def _build_hud_css(theme: Dict[str, Any]) -> bytes:
     accent = str(theme.get("accent") or "#10b981")
     accent_alt = str(theme.get("accent_alt") or "#f97316")
+    bg_deep = str(theme.get("bg_deep") or "#090c10")
+    bg_base = str(theme.get("bg_base") or "#0c1016")
     fg = str(theme.get("fg") or "#f3f6f9")
     fg_dim = str(theme.get("fg_dim") or "#cbd5e1")
     urgent = str(theme.get("urgent") or "#fb7185")
     warn = str(theme.get("warn") or "#f59e0b")
     ar, ag, ab = hex_to_rgb01(accent)
     a2r, a2g, a2b = hex_to_rgb01(accent_alt)
+    dr, dg, db = hex_to_rgb01(bg_deep, (9 / 255.0, 12 / 255.0, 16 / 255.0))
+    br, bg_g, bb = hex_to_rgb01(bg_base, (12 / 255.0, 16 / 255.0, 22 / 255.0))
+    shell_bg = f"rgba({int(dr*255)}, {int(dg*255)}, {int(db*255)}, 0.94)"
+    pop_bg = f"rgba({int(br*255)}, {int(bg_g*255)}, {int(bb*255)}, 0.96)"
     acc_rgba = f"rgba({int(ar*255)}, {int(ag*255)}, {int(ab*255)}, 0.48)"
     acc_soft = f"rgba({int(ar*255)}, {int(ag*255)}, {int(ab*255)}, 0.16)"
     acc_alt_soft = f"rgba({int(a2r*255)}, {int(a2g*255)}, {int(a2b*255)}, 0.22)"
@@ -70,7 +76,7 @@ window, .background {{
     font-family: "Inter", "JetBrains Mono", "Symbols Nerd Font Mono", sans-serif;
 }}
 .awdive-shell {{
-    background: rgba(9, 12, 16, 0.92);
+    background: {shell_bg};
     border: 1px solid {acc_rgba};
     border-radius: 18px;
     padding: 8px 12px;
@@ -175,7 +181,7 @@ window, .background {{
     font-weight: 600;
 }}
 popover > contents {{
-    background: rgba(12, 16, 22, 0.96);
+    background: {pop_bg};
     border: 1px solid {acc_rgba};
     border-radius: 12px;
     padding: 10px;

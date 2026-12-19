@@ -75,6 +75,34 @@ class TestAwdiveCore(unittest.TestCase):
             self.assertEqual(t_back["kicker_brand"], "AITHEROS")
             self.assertEqual(t_back["accent"], "#00e5ff")
 
+            # 5. Hearth (Family Seed) warm amber/terracotta OLED, never misclassified as Zen
+            dc.write_text(
+                json.dumps({
+                    "ui_shell": "hearth",
+                    "layout_mode": "command",
+                    "modules": {"left_rail": False, "mmo_hotbar": False, "canvas": True},
+                }),
+                encoding="utf-8",
+            )
+            t_hearth = load_os_theme(darkglass_path=dg, desktop_path=dc)
+            self.assertEqual(t_hearth["ui_shell"], "hearth")
+            self.assertEqual(t_hearth["preset"], "hearth")
+            self.assertEqual(t_hearth["layout_mode"], "command")
+            self.assertEqual(t_hearth["brand_name"], "Hearth")
+            self.assertEqual(t_hearth["kicker_brand"], "HEARTH")
+            self.assertEqual(t_hearth["kicker_glyph"], "✿")
+            self.assertEqual(t_hearth["accent"], "#f4a261")
+            self.assertEqual(t_hearth["accent_alt"], "#e07a5f")
+            self.assertEqual(t_hearth["bg_deep"], "#050404")
+
+            # 6. Returning from Hearth -> AitherOS snaps cleanly even if darkglass lags
+            dg.write_text(json.dumps({"preset": "hearth", "accent": "#f4a261"}), encoding="utf-8")
+            dc.write_text(json.dumps({"ui_shell": "aitheros", "layout_mode": "command"}), encoding="utf-8")
+            t_back2 = load_os_theme(darkglass_path=dg, desktop_path=dc)
+            self.assertEqual(t_back2["ui_shell"], "aitheros")
+            self.assertEqual(t_back2["preset"], "aitheros")
+            self.assertEqual(t_back2["accent"], "#00e5ff")
+
     def test_json_extractor(self) -> None:
         raw = '<think>plan</think>\n```json\n{"thought":"ok","actions":[{"type":"done","summary":"hi"}]}\n```'
         parsed = _extract_json_obj(raw)
