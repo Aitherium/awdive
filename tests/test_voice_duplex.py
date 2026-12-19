@@ -456,7 +456,10 @@ class TestMicStopAndCancelRegression(unittest.TestCase):
         self.assertEqual(transcripts, [])
 
     def test_daemon_mic_toggle_off_ignores_stale_level_and_resets_status(self) -> None:
-        from tests.test_takeover_submap import _make_test_daemon
+        try:
+            from tests.test_takeover_submap import _make_test_daemon
+        except ModuleNotFoundError:
+            from test_takeover_submap import _make_test_daemon
 
         class _LiveHUD:
             def __init__(self) -> None:

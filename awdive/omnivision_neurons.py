@@ -47,7 +47,7 @@ DEFAULT_MISSION_CONTROL_URL = "http://127.0.0.1:9446"
 DEFAULT_AGENT_URL = "http://127.0.0.1:10001"
 DEFAULT_AWDESK_URL = "http://127.0.0.1:47931"
 DEFAULT_HARNESS_URL = "http://127.0.0.1:8362"
-DEFAULT_FUSION_URL = "https://127.0.0.1:8150"
+DEFAULT_FUSION_URL = "http://127.0.0.1:8150"
 
 # Canonical mapping from awdive functional domains / pillars to Six Pillars + Active Neurons
 # in awnix-mission-control's CognitiveSpine (`SYSTEM_NEURONS` + `SPIRIT_NEURONS`).
@@ -134,6 +134,14 @@ def _normalize_url(raw: Optional[str], default: str) -> str:
     if not val or val.lower() in ("off", "none", "disabled", "0", "false"):
         return ""
     return val.rstrip("/")
+
+
+def _normalize_agent_base_url(raw: Optional[str], default: str) -> str:
+    base = _normalize_url(raw, default)
+    for suffix in ("/chat", "/health"):
+        if base.lower().endswith(suffix):
+            base = base[: -len(suffix)].rstrip("/")
+    return base
 
 
 def _default_observations_path() -> Path:
@@ -248,7 +256,7 @@ class OmniVisionNeuronBridge:
             os.environ.get("AWDIVE_MISSION_CONTROL_URL") if mission_control_url is None else mission_control_url,
             DEFAULT_MISSION_CONTROL_URL,
         )
-        self.agent_url = _normalize_url(
+        self.agent_url = _normalize_agent_base_url(
             os.environ.get("AWDIVE_AGENT_URL") if agent_url is None else agent_url,
             DEFAULT_AGENT_URL,
         )
@@ -1034,8 +1042,26 @@ class OmniVisionNeuronBridge:
     def _probe_agent(self) -> Dict[str, Any]:
         if not self.agent_url:
             return {"online": False, "url": "", "error": "disabled"}
-        ok, code, health, err = self._http_json("GET", f"{self.agent_url}/health")
-        token_present = bool(self._read_daemon_token())
+        tok = self._read_daemon_token()
+        token_present = bool(tok)
+        hdrs = {"X-Aither-Local-Token": tok} if tok else None
+        probe_timeout = max(1.5, self.http_timeout_s * 2.0)
+        ok, code, health, err = self._http_json(
+            "GET", f"{self.agent_url}/health", headers=hdrs, timeout_s=probe_timeout
+        )
+        if not ok and code == 0:
+            time.sleep(0.12)
+            ok, code, health, err = self._http_json(
+                "GET", f"{self.agent_url}/health", headers=hdrs, timeout_s=probe_timeout
+            )
+        if not ok and code in (401, 403):
+            return {
+                "online": True,
+                "url": self.agent_url,
+                "status": "auth_required",
+                "http_status": code,
+                "token_present": token_present,
+            }
         if not ok or not isinstance(health, dict):
             return {
                 "online": False,
@@ -1082,7 +1108,7 @@ class OmniVisionNeuronBridge:
             futs = {name: pool.submit(fn) for name, fn in probes.items()}
             for name, fut in futs.items():
                 try:
-                    services[name] = fut.result(timeout=max(1.5, self.http_timeout_s * 3.0))
+                    services[name] = fut.result(timeout=max(3.5, self.http_timeout_s * 4.5))
                 except Exception as exc:
                     services[name] = {"online": False, "error": str(exc)}
 
@@ -1124,7 +1150,14 @@ class OmniVisionNeuronBridge:
                 "last_pulse": dict(self._last_pulse) if isinstance(self._last_pulse, dict) else None,
             }
 
-        if refresh_if_stale_s > 0 and (age is None or age > refresh_if_stale_s):
+        effective_stale_s = refresh_if_stale_s
+        if isinstance(cached, dict):
+            oc = int(cached.get("online_count") or 0)
+            ts_tot = int(cached.get("total_services") or 5)
+            if oc < ts_tot and effective_stale_s > 0:
+                effective_stale_s = min(effective_stale_s, 4.0)
+
+        if effective_stale_s > 0 and (age is None or age > effective_stale_s):
             self.probe_integrations_async()
 
         if isinstance(cached, dict):

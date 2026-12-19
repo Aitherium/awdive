@@ -104,6 +104,7 @@ HIGH_RISK_PATTERNS = re.compile(
 VISION_CANDIDATES: List[Tuple[str, str]] = [
     ("http://127.0.0.1:10000/v1/chat/completions", "aitherzeal-35b"),
     ("https://127.0.0.1:8150/v1/chat/completions", "aither-vision"),
+    ("http://127.0.0.1:8150/v1/chat/completions", "aither-vision"),
     ("http://127.0.0.1:8080/v1/chat/completions", "default"),
 ]
 
@@ -159,12 +160,15 @@ GROUNDER_CANDIDATES: List[Tuple[str, str]] = [
     ("http://127.0.0.1:10000/v1/chat/completions", "aither-bits-4b"),
     ("http://127.0.0.1:10000/v1/chat/completions", "bonsai2-4b"),
     ("http://127.0.0.1:10000/v1/chat/completions", "aitherzeal-35b"),
+    ("http://127.0.0.1:8150/v1/chat/completions", "aitherbits-4b"),
+    ("http://127.0.0.1:8150/v1/chat/completions", "aitherzeal-35b"),
     ("https://127.0.0.1:8150/v1/chat/completions", "aitherbits-4b"),
     ("https://127.0.0.1:8150/v1/chat/completions", "aither-grounder"),
     ("http://127.0.0.1:8080/v1/chat/completions", "default"),
 ]
 
 STRUCTURED_FALLBACK_CANDIDATES: List[Tuple[str, str]] = [
+    ("http://127.0.0.1:8150/v1/chat/completions", "aitherzeal-35b"),
     ("https://127.0.0.1:8150/v1/chat/completions", "inkling-2-mini"),
     ("http://127.0.0.1:10000/v1/chat/completions", "default"),
 ]
@@ -745,35 +749,7 @@ def probe_vision_backend(cfg: Dict[str, Any]) -> Tuple[str, str]:
 
     ctx = _ssl_noverify()
 
-    if custom_url:
-        u = custom_url.rstrip("/")
-        if not u.endswith("/chat/completions"):
-            u = u + ("/chat/completions" if u.endswith("/v1") else "/v1/chat/completions")
-        # When failover endpoints are configured, verify custom_url liveness first and fail over if dead.
-        if extra_eps:
-            custom_base = _normalize_base(u)
-            pref_custom = (
-                (custom_model, "aitherzeal-35b", "aither-vision", *AITHERBITS_GROUNDER_MODELS)
-                if custom_model
-                else ("aitherzeal-35b", "aither-vision", *AITHERBITS_GROUNDER_MODELS)
-            )
-            hit = _probe_models_base(custom_base, pref_custom, timeout_s=1.2)
-            if hit:
-                return (u, custom_model or hit[1])
-            for extra in extra_eps:
-                if isinstance(extra, str) and extra.strip():
-                    eb = _normalize_base(extra)
-                    if eb and eb != custom_base:
-                        hit = _probe_models_base(
-                            eb,
-                            ("aitherzeal-35b", *AITHERBITS_GROUNDER_MODELS, "aither-vision"),
-                            timeout_s=2.0,
-                        )
-                        if hit:
-                            return hit
-        return (u, custom_model or "aither-vision")
-
-    # 1. Probe local-first OpenAI-compatible vision endpoints, plus configured/env peers
+    # 1. Build ordered candidate probe list: custom_url -> extra_eps -> env -> local defaults
     probe_bases: List[Tuple[str, Tuple[str, ...]]] = []
     seen_bases: set[str] = set()
 
@@ -783,22 +759,50 @@ def probe_vision_backend(cfg: Dict[str, Any]) -> Tuple[str, str]:
             seen_bases.add(nb)
             probe_bases.append((nb, preferred_ids))
 
-    for extra in extra_eps:
-        if isinstance(extra, str) and extra.strip():
-            _add_base(extra, ("aitherzeal-35b", *AITHERBITS_GROUNDER_MODELS, "aither-vision"))
+    custom_fallback: Optional[Tuple[str, str]] = None
+    if custom_url:
+        u = custom_url.rstrip("/")
+        if not u.endswith("/chat/completions"):
+            u = u + ("/chat/completions" if u.endswith("/v1") else "/v1/chat/completions")
+        custom_fallback = (u, custom_model or "aither-vision")
+        pref_custom = (
+            (custom_model, "aitherzeal-35b", "aither-vision", *AITHERBITS_GROUNDER_MODELS)
+            if custom_model
+            else ("aitherzeal-35b", "aither-vision", *AITHERBITS_GROUNDER_MODELS)
+        )
+        _add_base(u, pref_custom)
+
+    def _is_loopback_base(raw_base: str) -> bool:
+        try:
+            host = (urllib.parse.urlparse(raw_base).hostname or "").strip().lower()
+            return host in ("127.0.0.1", "localhost", "::1")
+        except Exception:
+            return False
+
+    local_extra_eps = [ep for ep in extra_eps if isinstance(ep, str) and ep.strip() and _is_loopback_base(ep)]
+    remote_extra_eps = [ep for ep in extra_eps if isinstance(ep, str) and ep.strip() and not _is_loopback_base(ep)]
+
+    for extra in local_extra_eps:
+        _add_base(extra, ("aitherzeal-35b", *AITHERBITS_GROUNDER_MODELS, "aither-vision"))
     for env_key in ("AITHER_AWZEAL_URL", "AITHER_ROUTER_URL", "AITHER_FUSION_URL"):
         env_val = os.environ.get(env_key, "").strip()
         if env_val:
             _add_base(env_val, ("aitherzeal-35b", *AITHERBITS_GROUNDER_MODELS, "aither-vision"))
     _add_base("http://127.0.0.1:10000", ("aitherzeal-35b", *AITHERBITS_GROUNDER_MODELS, "aither-vision"))
+    _add_base("http://127.0.0.1:8150", ("aitherzeal-35b", "aither-vision", *AITHERBITS_GROUNDER_MODELS))
     _add_base("https://127.0.0.1:8150", ("aitherzeal-35b", "aither-vision", *AITHERBITS_GROUNDER_MODELS))
     _add_base("http://127.0.0.1:8080", ("default", "aitherzeal-35b", *AITHERBITS_GROUNDER_MODELS))
+    for extra in remote_extra_eps:
+        _add_base(extra, ("aitherzeal-35b", *AITHERBITS_GROUNDER_MODELS, "aither-vision"))
 
     for base, preferred_ids in probe_bases:
-        hit = _probe_models_base(base, preferred_ids, timeout_s=2.0)
+        t_out = 1.2 if _is_loopback_base(base) else 1.5
+        hit = _probe_models_base(base, preferred_ids, timeout_s=t_out)
         if hit:
             return hit
 
+    if custom_fallback is not None:
+        return custom_fallback
     return VISION_CANDIDATES[0]
 
 
@@ -829,20 +833,32 @@ def probe_grounder_backend(cfg: Dict[str, Any]) -> Tuple[str, str]:
         (custom_model, *GROUNDER_PREFERRED_MODELS) if custom_model else GROUNDER_PREFERRED_MODELS
     )
     probe_bases: List[str] = []
+
+    def _norm_gbase(raw: str) -> str:
+        b = str(raw or "").strip().rstrip("/")
+        if b.endswith("/v1/chat/completions"):
+            b = b[: -len("/v1/chat/completions")]
+        elif b.endswith("/chat/completions"):
+            b = b[: -len("/chat/completions")]
+        elif b.endswith("/v1"):
+            b = b[: -len("/v1")]
+        return b
+
     extra_eps = list(cfg.get("grounder_endpoints") or [])
     env_eps = os.environ.get("AWDIVE_GROUNDER_ENDPOINTS", "")
     if env_eps:
         extra_eps.extend(p.strip() for p in env_eps.split(",") if p.strip())
     for extra in extra_eps:
         if isinstance(extra, str) and extra.strip():
-            b = extra.strip().rstrip("/")
-            if b.endswith("/v1/chat/completions"):
-                b = b[: -len("/v1/chat/completions")]
-            elif b.endswith("/v1"):
-                b = b[: -len("/v1")]
+            b = _norm_gbase(extra)
             if b and b not in probe_bases:
                 probe_bases.append(b)
-    for default_base in ("http://127.0.0.1:10000", "https://127.0.0.1:8150", "http://127.0.0.1:8080"):
+    for default_base in (
+        "http://127.0.0.1:10000",
+        "http://127.0.0.1:8150",
+        "https://127.0.0.1:8150",
+        "http://127.0.0.1:8080",
+    ):
         if default_base not in probe_bases:
             probe_bases.append(default_base)
 
@@ -850,7 +866,7 @@ def probe_grounder_backend(cfg: Dict[str, Any]) -> Tuple[str, str]:
         try:
             with urllib.request.urlopen(
                 f"{base}/v1/models",
-                timeout=1.5,
+                timeout=1.2,
                 context=ctx if base.startswith("https://") else None,
             ) as r:
                 d = json.loads(r.read().decode("utf-8", "ignore"))

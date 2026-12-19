@@ -220,6 +220,104 @@ class TestAwdiveCore(unittest.TestCase):
         finally:
             br.close()
 
+    def test_vision_backend_fails_over_to_local_http_8150_when_10000_down(self) -> None:
+        from unittest import mock
+        from awdive import agent_engine
+
+        class _Resp:
+            def __init__(self, payload: dict) -> None:
+                self._raw = json.dumps(payload).encode("utf-8")
+
+            def read(self) -> bytes:
+                return self._raw
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        called_urls: list[str] = []
+
+        def _fake_urlopen(url, timeout=2.0, context=None):
+            u = str(url)
+            called_urls.append(u)
+            if u.startswith("http://127.0.0.1:8150/v1/models"):
+                return _Resp({"data": [{"id": "aitherzeal-35b", "aither": {"available": True}}, {"id": "aither-vision", "aither": {"available": True}}]})
+            raise OSError("connection refused")
+
+        with mock.patch.object(agent_engine.urllib.request, "urlopen", side_effect=_fake_urlopen):
+            v_url, v_model = agent_engine.probe_vision_backend({
+                "vision_url": "http://127.0.0.1:10000/v1/chat/completions",
+                "vision_model": "aitherbits-4b-v3-omni",
+                "vision_endpoints": [
+                    "https://100.64.0.2:8150/v1/chat/completions",
+                    "http://100.64.0.1:8124/v1/chat/completions",
+                ],
+            })
+        self.assertEqual(v_url, "http://127.0.0.1:8150/v1/chat/completions")
+        self.assertEqual(v_model, "aitherzeal-35b")
+        # Local :8150 must be probed BEFORE remote 100.64.x.x peers (zero multi-second stall!)
+        self.assertFalse(any("100.64." in u for u in called_urls))
+
+    def test_vision_backend_selects_advertised_model_over_stale_custom_model(self) -> None:
+        from unittest import mock
+        from awdive import agent_engine
+
+        class _Resp:
+            def __init__(self, payload: dict) -> None:
+                self._raw = json.dumps(payload).encode("utf-8")
+
+            def read(self) -> bytes:
+                return self._raw
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        def _fake_urlopen(url, timeout=2.0, context=None):
+            if str(url).startswith("http://127.0.0.1:10000/v1/models"):
+                return _Resp({"data": [{"id": "aitherzeal-35b-5070"}, {"id": "aitherzeal-35b"}]})
+            raise OSError("offline")
+
+        with mock.patch.object(agent_engine.urllib.request, "urlopen", side_effect=_fake_urlopen):
+            v_url, v_model = agent_engine.probe_vision_backend({
+                "vision_url": "http://127.0.0.1:10000/v1/chat/completions",
+                "vision_model": "aitherbits-4b-v3-omni",
+            })
+        self.assertEqual(v_url, "http://127.0.0.1:10000/v1/chat/completions")
+        self.assertEqual(v_model, "aitherzeal-35b")
+
+    def test_awsh_agent_probe_normalizes_chat_suffix_and_retries_transient_timeout(self) -> None:
+        from unittest import mock
+        from awdive.omnivision_neurons import OmniVisionNeuronBridge
+
+        br = OmniVisionNeuronBridge(
+            contextd_url="",
+            mission_control_url="",
+            agent_url="http://127.0.0.1:10001/chat",
+            awdesk_url="",
+        )
+        self.assertEqual(br.agent_url, "http://127.0.0.1:10001")
+        calls = {"n": 0}
+
+        def _flaky_http(method, url, payload=None, headers=None, timeout_s=None):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return (False, 0, None, "timed out")
+            return (True, 200, {"status": "healthy", "agent": "aither", "version": "4.2.8"}, "")
+
+        try:
+            with mock.patch.object(br, "_http_json", side_effect=_flaky_http):
+                res = br._probe_agent()
+            self.assertTrue(res["online"])
+            self.assertEqual(res["agent"], "aither")
+            self.assertEqual(calls["n"], 2)
+        finally:
+            br.close()
+
 
 if __name__ == "__main__":
     unittest.main()
