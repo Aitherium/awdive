@@ -7,7 +7,7 @@ name = "awdive"
 version = "2.2.0"
 description = "Sovereign real-time voice & vision desktop computer-use agent for awnix, AitherOS, UprizeOS, and Hyprland Wayland."
 readme = "README.md"
-license = {text = "Apache-2.0"}
+license = {text = "LicenseRef-MITNC-1.0"}
 requires-python = ">=3.11"
 authors = [{name = "Aitherium", email = "engineering@aitherium.com"}]
 keywords = ["awdive", "aitherdive", "wayland", "hyprland", "computer-use", "multimodal", "voice", "at-spi", "awnix", "aitheros", "uprizeos"]
