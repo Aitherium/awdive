@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import inspect
+import os
 import re
 import sys
 import time
@@ -505,6 +506,111 @@ class TestMoatGuardZeroLeak(unittest.TestCase):
                     rx.search(content),
                     f"Moat-guard leak {rx.pattern!r} found in {src_path.name}",
                 )
+
+
+class TestAwxrSpatialFastPath(unittest.TestCase):
+    def test_try_awxr_spatial_command_match_miss_and_failsoft(self) -> None:
+        import http.server
+        import json as _json
+        import threading
+        from unittest import mock
+
+        from awdive import agent_engine
+
+        seen: list = []
+
+        class _Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_a):
+                return
+
+            def do_POST(self) -> None:
+                n = int(self.headers.get("Content-Length") or "0")
+                req = _json.loads(self.rfile.read(n).decode("utf-8") or "{}")
+                seen.append(req)
+                txt = str(req.get("text") or "").strip().lower()
+                if txt in ("head gaze mode", "gestures on", "cast shadow clone"):
+                    resp = {
+                        "ok": True,
+                        "matched": True,
+                        "action": "pointer.calibrate" if "gaze" in txt else "session.set",
+                        "route": "instant",
+                        "reply": "Head gaze mode active." if "gaze" in txt else "Gestures on.",
+                        "silent": False,
+                    }
+                else:
+                    resp = {"ok": True, "matched": False}
+                body = _json.dumps(resp).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv = http.server.HTTPServer(("127.0.0.1", 0), _Handler)
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        url = f"http://127.0.0.1:{port}/api/xr/voice/command"
+        try:
+            # 1. Direct helper match
+            hit = agent_engine._try_awxr_spatial_command("head gaze mode", url=url)
+            self.assertIsNotNone(hit)
+            assert hit is not None
+            self.assertTrue(hit["matched"])
+            self.assertEqual(hit["reply"], "Head gaze mode active.")
+            self.assertEqual(seen[-1]["instant_only"], True)
+            self.assertEqual(seen[-1]["speak"], False)
+            self.assertEqual(seen[-1]["source"], "awdive")
+
+            # 2. Direct helper miss (conversational prompt falls through cleanly)
+            miss = agent_engine._try_awxr_spatial_command("open firefox and check email", url=url)
+            self.assertIsNone(miss)
+
+            # 3. Fail-soft when awxr is offline
+            down = agent_engine._try_awxr_spatial_command(
+                "gestures on", timeout=0.1, url="http://127.0.0.1:1/api/xr/voice/command"
+            )
+            self.assertIsNone(down)
+
+            # 4. AwdiveEngine fast-path completes with 0 LLM calls and updates status_text
+            eng = agent_engine.AwdiveEngine.__new__(agent_engine.AwdiveEngine)
+            eng._lock = threading.RLock()
+            eng._mode = "drive"
+            eng._run_id = 1
+            eng._step = 0
+            eng._phase = "seeing"
+            eng._status_text = "Seeing · Step 1"
+            eng._history = []
+            eng._last_scroll = None
+            eng.cfg = {"voice_feedback": True}
+            spoken: list = []
+            eng.on_speak = lambda s: spoken.append(s)
+            eng._emit_state = lambda: None
+            stop_ev = threading.Event()
+
+            with mock.patch.object(agent_engine, "AWXR_VOICE_CMD_URL", url), \
+                 mock.patch.dict(os.environ, {"AWDIVE_TEST_LIVE_AWXR": "1"}):
+                handled = eng._try_awxr_spatial_fast_path("head gaze mode", run_id=1, stop_ev=stop_ev)
+                self.assertTrue(handled)
+                self.assertEqual(eng._phase, "done")
+                self.assertEqual(eng._step, 1)
+                self.assertEqual(eng._status_text, "Head gaze mode active.")
+                self.assertEqual(spoken, ["Head gaze mode active."])
+
+                # Unmatched prompt returns False -> continues to instant_grammar / LLM loop
+                self.assertFalse(
+                    eng._try_awxr_spatial_fast_path("hello Aither what is the weather", run_id=1, stop_ev=stop_ev)
+                )
+
+                # execute_instant routes matched spatial command via awxr with 0 LLM calls
+                ex = eng.execute_instant("gestures on")
+                self.assertTrue(ex["ok"])
+                self.assertTrue(ex["matched"])
+                self.assertEqual(ex["source"], "awxr")
+                self.assertEqual(ex["reply"], "Gestures on.")
+        finally:
+            srv.shutdown()
+            srv.server_close()
 
 
 if __name__ == "__main__":

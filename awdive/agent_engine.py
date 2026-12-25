@@ -19,6 +19,7 @@ Supports:
 from __future__ import annotations
 
 import base64
+import http.client
 import importlib
 import io
 import json
@@ -121,6 +122,74 @@ _MUTATING_ACTION_TYPES = frozenset({
 })
 
 _CLIPBOARD_GOAL_RE = re.compile(r"\b(copy|copied|paste|clipboard|select|highlight|paragraph|text|cut)\b", re.I)
+
+AWXR_BASE_URL = os.environ.get(
+    "AWXR_URL",
+    f"http://127.0.0.1:{os.environ.get('AWXR_PORT', '9455')}",
+).rstrip("/")
+AWXR_VOICE_CMD_URL = f"{AWXR_BASE_URL}/api/xr/voice/command"
+AWXR_CONTEXT_URL = f"{AWXR_BASE_URL}/api/xr/context"
+
+
+def _try_awxr_spatial_command(
+    command: str,
+    *,
+    timeout: float = 0.35,
+    url: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """Fail-soft <5ms bridge into local `awxr` (:9455) instant spatial/a11y/Jutsu router.
+
+    Uses `http.client` directly (isolated from LLM `urllib.request.urlopen` mocks) and
+    returns the `awxr` JSON dict ONLY when `ok` and `matched` are explicitly True.
+    """
+    clean = str(command or "").strip()
+    if not clean:
+        return None
+    endpoint = str(url or AWXR_VOICE_CMD_URL).strip()
+    if not endpoint:
+        return None
+    # Guard against live-daemon side effects during unit tests unless explicitly opted-in via url/env
+    if url is None and os.environ.get("PYTEST_CURRENT_TEST") and not os.environ.get("AWDIVE_TEST_LIVE_AWXR"):
+        return None
+    try:
+        parsed = urllib.parse.urlsplit(endpoint)
+        host = parsed.hostname or "127.0.0.1"
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        path = parsed.path or "/api/xr/voice/command"
+        if parsed.query:
+            path = f"{path}?{parsed.query}"
+        body = json.dumps(
+            {
+                "text": clean,
+                "instant_only": True,
+                "speak": False,
+                "source": "awdive",
+            }
+        ).encode("utf-8")
+        conn: http.client.HTTPConnection = (
+            http.client.HTTPSConnection(host, port, timeout=float(timeout))
+            if parsed.scheme == "https"
+            else http.client.HTTPConnection(host, port, timeout=float(timeout))
+        )
+        try:
+            conn.request(
+                "POST",
+                path,
+                body=body,
+                headers={"Content-Type": "application/json", "Accept": "application/json"},
+            )
+            resp = conn.getresponse()
+            raw = resp.read()
+        finally:
+            conn.close()
+        if resp.status < 200 or resp.status >= 300:
+            return None
+        data = json.loads(raw.decode("utf-8", errors="replace") or "{}")
+        if isinstance(data, dict) and data.get("ok") is True and data.get("matched") is True:
+            return data
+    except Exception:
+        pass
+    return None
 
 
 def _read_clipboard_text(max_chars: int = 180) -> str:
@@ -3342,12 +3411,9 @@ class AwdiveEngine:
         active_app: str = "",
         frame: Optional[ScreenFrame] = None,
     ) -> Dict[str, Any]:
-        """Execute a 0-ms Instant Grammar command through the safety gate with 0 LLM calls."""
+        """Execute a 0-ms Instant Grammar or `awxr` spatial command with 0 LLM calls."""
         ig = _get_instant_grammar()
         match_fn = getattr(ig, "match_instant_command", None) if ig is not None else None
-        if not callable(match_fn):
-            return {"ok": False, "matched": False, "error": "instant_grammar unavailable"}
-
         now_mono = time.monotonic()
         app_name = str(active_app or "").strip()
         if not app_name and frame is not None:
@@ -3355,16 +3421,42 @@ class AwdiveEngine:
             if isinstance(aw, dict):
                 app_name = str(aw.get("class") or aw.get("title") or "").strip()
 
-        try:
-            match = match_fn(
-                command,
-                active_app=app_name,
-                last_scroll=self._last_scroll,
-                now=now_mono,
-            )
-        except TypeError:
-            match = match_fn(command, active_app=app_name)
+        match = None
+        if callable(match_fn):
+            try:
+                match = match_fn(
+                    command,
+                    active_app=app_name,
+                    last_scroll=self._last_scroll,
+                    now=now_mono,
+                )
+            except TypeError:
+                match = match_fn(command, active_app=app_name)
+
         if match is None:
+            xr_res = _try_awxr_spatial_command(command)
+            if xr_res is not None:
+                reply_txt = str(xr_res.get("reply") or xr_res.get("action") or command).strip()
+                with self._lock:
+                    self._status_text = reply_txt[:90]
+                self._emit_state()
+                return {
+                    "ok": True,
+                    "matched": True,
+                    "source": "awxr",
+                    "action": str(xr_res.get("action") or ""),
+                    "route": str(xr_res.get("route") or "awxr"),
+                    "summary": reply_txt,
+                    "reply": reply_txt,
+                    "results": [reply_txt],
+                    "denied": False,
+                    "cancelled": False,
+                    "reason": "",
+                    "records": [],
+                    "awxr": xr_res,
+                }
+            if not callable(match_fn):
+                return {"ok": False, "matched": False, "error": "instant_grammar unavailable"}
             return {"ok": False, "matched": False}
 
         actions = getattr(match, "actions", None)
@@ -3769,6 +3861,36 @@ class AwdiveEngine:
             return False
         return 0.0 <= dirty_pct < DIRTY_SKIP_THRESHOLD_PCT
 
+    def _try_awxr_spatial_fast_path(
+        self,
+        goal_snapshot: str,
+        *,
+        run_id: int,
+        stop_ev: threading.Event,
+    ) -> bool:
+        """Attempt <5ms `awxr` spatial/a11y/Jutsu command match before screen-capture or LLM calls.
+
+        Returns True when handled (0 LLM calls), surfacing `reply` in `status_text`.
+        """
+        if self._mode == "guide":
+            return False
+        xr_res = _try_awxr_spatial_command(goal_snapshot)
+        if xr_res is None:
+            return False
+        reply_txt = str(xr_res.get("reply") or xr_res.get("action") or goal_snapshot).strip()
+        silent = bool(xr_res.get("silent", False))
+        with self._lock:
+            if stop_ev.is_set() or run_id != self._run_id:
+                return True
+            self._history.append(f"awxr: {reply_txt[:120]}")
+            self._step += 1
+            self._phase = "done"
+            self._status_text = reply_txt[:90]
+        if not silent and self.on_speak and self.cfg.get("voice_feedback", True):
+            self.on_speak(reply_txt)
+        self._emit_state()
+        return True
+
     def _try_instant_fast_path(
         self,
         goal_snapshot: str,
@@ -3785,23 +3907,23 @@ class AwdiveEngine:
             return False
         ig = _get_instant_grammar()
         match_fn = getattr(ig, "match_instant_command", None) if ig is not None else None
-        if not callable(match_fn):
-            return False
-        aw = getattr(frame, "active_window", None)
-        active_app = str(aw.get("class") or aw.get("title") or "").strip() if isinstance(aw, dict) else ""
-        try:
-            match = match_fn(
-                goal_snapshot,
-                active_app=active_app,
-                last_scroll=self._last_scroll,
-                now=time.monotonic(),
-            )
-        except TypeError:
-            match = match_fn(goal_snapshot, active_app=active_app)
-        except Exception:
-            return False
+        match = None
+        if callable(match_fn):
+            aw = getattr(frame, "active_window", None)
+            active_app = str(aw.get("class") or aw.get("title") or "").strip() if isinstance(aw, dict) else ""
+            try:
+                match = match_fn(
+                    goal_snapshot,
+                    active_app=active_app,
+                    last_scroll=self._last_scroll,
+                    now=time.monotonic(),
+                )
+            except TypeError:
+                match = match_fn(goal_snapshot, active_app=active_app)
+            except Exception:
+                match = None
         if match is None:
-            return False
+            return self._try_awxr_spatial_fast_path(goal_snapshot, run_id=run_id, stop_ev=stop_ev)
 
         actions = getattr(match, "actions", None)
         if actions is None and isinstance(match, dict):
