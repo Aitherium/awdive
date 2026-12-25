@@ -1180,6 +1180,38 @@ class AwdiveDaemon:
                     "rule": raw_v["rule"],
                     "latency_ms": round((time.monotonic() - t0) * 1000.0, 2),
                 }
+            if not dry_run:
+                try:
+                    from .agent_engine import _try_awxr_spatial_command as _try_awxr_cmd
+
+                    xr_res = _try_awxr_cmd(command)
+                except Exception:
+                    xr_res = None
+                if xr_res is not None:
+                    reply_txt = str(xr_res.get("reply") or xr_res.get("action") or command).strip()
+                    eng = getattr(self, "engine", None)
+                    if eng is not None:
+                        try:
+                            with eng._lock:
+                                eng._status_text = reply_txt[:90]
+                            eng._emit_state()
+                        except Exception:
+                            pass
+                    return {
+                        "ok": True,
+                        "action": "instant",
+                        "source": "awxr",
+                        "command": command,
+                        "matched": True,
+                        "executed": True,
+                        "decision": "allow",
+                        "verdict": "allow",
+                        "summary": reply_txt,
+                        "reply": reply_txt,
+                        "results": [reply_txt],
+                        "awxr": xr_res,
+                        "latency_ms": round((time.monotonic() - t0) * 1000.0, 2),
+                    }
             return {
                 "ok": False,
                 "action": "instant",
