@@ -18,11 +18,29 @@ from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 LIB_DIR = Path.home() / ".local" / "lib"
-if (REPO_ROOT / "awdive" / "omnivision_neurons.py").is_file():
-    if str(REPO_ROOT) not in sys.path:
-        sys.path.insert(0, str(REPO_ROOT))
-elif str(LIB_DIR) not in sys.path:
-    sys.path.insert(0, str(LIB_DIR))
+
+
+def _ensure_pkg() -> None:
+    if (REPO_ROOT / "awdive" / "omnivision_neurons.py").is_file():
+        root_str = str(REPO_ROOT)
+        if root_str in sys.path:
+            sys.path.remove(root_str)
+        sys.path.insert(0, root_str)
+        for mod_name in list(sys.modules):
+            if mod_name == "awdive" or mod_name.startswith("awdive."):
+                mod = sys.modules.get(mod_name)
+                mod_file = getattr(mod, "__file__", None) or ""
+                try:
+                    resolved = str(Path(mod_file).resolve()) if mod_file else ""
+                except OSError:
+                    resolved = ""
+                if not resolved.startswith(root_str + "/"):
+                    sys.modules.pop(mod_name, None)
+    elif str(LIB_DIR) not in sys.path:
+        sys.path.insert(0, str(LIB_DIR))
+
+
+_ensure_pkg()
 
 from awdive import daemon as daemon_mod
 from awdive import omnivision_neurons as omnivision_neurons_mod
