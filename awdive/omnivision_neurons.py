@@ -27,11 +27,13 @@ from __future__ import annotations
 
 import concurrent.futures
 import datetime as _dt
+import http.client
 import ipaddress
 import json
 import os
 import re
 import shutil
+import socket
 import ssl
 import threading
 import time
@@ -230,6 +232,20 @@ def _extract_a2a_reply(resp: Mapping[str, Any]) -> str:
     return ""
 
 
+class _UnixHTTPConnection(http.client.HTTPConnection):
+    """Minimal stdlib HTTP/1.1 client over an AF_UNIX stream socket."""
+
+    def __init__(self, socket_path: str, timeout: float = 0.8) -> None:
+        super().__init__("localhost", timeout=timeout)
+        self._socket_path = socket_path
+
+    def connect(self) -> None:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(self.timeout)
+        sock.connect(self._socket_path)
+        self.sock = sock
+
+
 class OmniVisionNeuronBridge:
     """Bidirectional bridge between awdive, OmniVision, contextd, Six Pillars & Neuron Swarms."""
 
@@ -237,6 +253,7 @@ class OmniVisionNeuronBridge:
         self,
         *,
         contextd_url: Optional[str] = None,
+        contextd_sock: Optional[str] = None,
         mission_control_url: Optional[str] = None,
         agent_url: Optional[str] = None,
         awdesk_url: Optional[str] = None,
@@ -252,6 +269,7 @@ class OmniVisionNeuronBridge:
             os.environ.get("AWDIVE_CONTEXTD_URL") if contextd_url is None else contextd_url,
             DEFAULT_CONTEXTD_URL,
         )
+        self._explicit_contextd_sock = contextd_sock
         self.mission_control_url = _normalize_url(
             os.environ.get("AWDIVE_MISSION_CONTROL_URL") if mission_control_url is None else mission_control_url,
             DEFAULT_MISSION_CONTROL_URL,
@@ -403,6 +421,94 @@ class OmniVisionNeuronBridge:
         except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
             return False, 0, None, str(exc)
 
+    def _resolve_contextd_sock(self) -> str:
+        if not self.contextd_url:
+            return ""
+        if self.contextd_url.startswith("unix://"):
+            return self.contextd_url[len("unix://"):].strip()
+        if self._explicit_contextd_sock is not None:
+            raw = str(self._explicit_contextd_sock).strip()
+            if not raw or raw.lower() in ("off", "none", "disabled", "0", "false"):
+                return ""
+            return str(Path(raw).expanduser())
+        if self.contextd_url != DEFAULT_CONTEXTD_URL:
+            return ""
+        for env_key in ("AWDIVE_CONTEXTD_SOCK", "AITHERD_USER_SOCK"):
+            val = os.environ.get(env_key, "").strip()
+            if val:
+                if val.lower() in ("off", "none", "disabled", "0", "false"):
+                    return ""
+                return str(Path(val).expanduser())
+        rt = os.environ.get("XDG_RUNTIME_DIR", "").strip() or f"/run/user/{os.getuid()}"
+        return str(Path(rt) / "aither" / "user.sock")
+
+    def _unix_http_json(
+        self,
+        method: str,
+        socket_path: str,
+        path: str,
+        payload: Optional[Dict[str, Any]] = None,
+        *,
+        headers: Optional[Dict[str, str]] = None,
+        timeout_s: Optional[float] = None,
+    ) -> Tuple[bool, int, Any, str]:
+        if not socket_path:
+            return False, 0, None, "disabled"
+        req_headers: Dict[str, str] = {
+            "Host": "localhost",
+            "Accept": "application/json",
+            "User-Agent": "awdive-bridge/2.0",
+        }
+        if headers:
+            req_headers.update(headers)
+        body: Optional[bytes] = None
+        if payload is not None:
+            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            req_headers.setdefault("Content-Type", "application/json")
+        timeout = self.http_timeout_s if timeout_s is None else float(timeout_s)
+        conn: Optional[_UnixHTTPConnection] = None
+        try:
+            conn = _UnixHTTPConnection(socket_path, timeout=timeout)
+            conn.request(method.upper(), path, body=body, headers=req_headers)
+            resp = conn.getresponse()
+            code = int(resp.status or 0)
+            raw = resp.read().decode("utf-8", errors="replace").strip()
+            if not raw:
+                return 200 <= code < 300, code, {}, ""
+            try:
+                parsed = json.loads(raw)
+            except ValueError:
+                parsed = {"raw": raw}
+            ok = 200 <= code < 300
+            err = "" if ok else f"HTTP {code}"
+            return ok, code, parsed, err
+        except (OSError, http.client.HTTPException, TimeoutError, ValueError) as exc:
+            return False, 0, None, str(exc)
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    def _contextd_post_event(self, payload: Dict[str, Any]) -> Tuple[bool, int, Any, str]:
+        if not self.contextd_url:
+            return False, 0, None, "disabled"
+        if not self.contextd_url.startswith("unix://"):
+            ok, code, body, err = self._http_json("POST", f"{self.contextd_url}/event", payload)
+            if ok:
+                return ok, code, body, err
+        else:
+            ok, code, body, err = False, 0, None, "unix scheme"
+        sock_path = self._resolve_contextd_sock()
+        if sock_path and Path(sock_path).exists():
+            u_ok, u_code, u_body, u_err = self._unix_http_json(
+                "POST", sock_path, "/context/event", payload
+            )
+            if u_ok or self.contextd_url.startswith("unix://"):
+                return u_ok, u_code, u_body, u_err
+        return ok, code, body, err
+
     def _submit_async(self, fn: Any, *args: Any, **kwargs: Any) -> bool:
         with self._stats_lock:
             if self._inflight_async >= self._max_async_backlog:
@@ -529,9 +635,7 @@ class OmniVisionNeuronBridge:
         contextd_status = 0
         contextd_error = ""
         if self.contextd_url:
-            contextd_ok, contextd_status, _body, contextd_error = self._http_json(
-                "POST",
-                f"{self.contextd_url}/event",
+            contextd_ok, contextd_status, _body, contextd_error = self._contextd_post_event(
                 {
                     "type": event_type,
                     "source": "awdive",
@@ -583,10 +687,8 @@ class OmniVisionNeuronBridge:
         clean_detail = " ".join(str(detail or "").split()).strip()[:220]
         ts_iso = _utc_iso()
 
-        # 1. awnix-contextd POST /event
-        ctx_ok, ctx_code, _ctx_body, ctx_err = self._http_json(
-            "POST",
-            f"{self.contextd_url}/event" if self.contextd_url else "",
+        # 1. awnix-contextd / aitherd-user POST /event (or /context/event over UDS)
+        ctx_ok, ctx_code, _ctx_body, ctx_err = self._contextd_post_event(
             {
                 "type": "neuron.pulse",
                 "source": "awdive",
@@ -706,9 +808,7 @@ class OmniVisionNeuronBridge:
         self.emit_neuron_pulse_async("swarm", "mcts_router", 0.9, f"Swarm dispatch: {clean_goal[:110]}")
         if self.contextd_url:
             self._submit_async(
-                self._http_json,
-                "POST",
-                f"{self.contextd_url}/event",
+                self._contextd_post_event,
                 {
                     "type": "awdive.swarm.dispatch",
                     "source": "awdive",
@@ -992,22 +1092,61 @@ class OmniVisionNeuronBridge:
     def _probe_contextd(self) -> Dict[str, Any]:
         if not self.contextd_url:
             return {"online": False, "url": "", "error": "disabled"}
-        ok, code, health, err = self._http_json("GET", f"{self.contextd_url}/health")
-        if not ok or not isinstance(health, dict):
-            return {"online": False, "url": self.contextd_url, "status": code, "error": err}
-        c_ok, _c_code, ctx, _c_err = self._http_json("GET", f"{self.contextd_url}/context")
-        out: Dict[str, Any] = {
-            "online": True,
-            "url": self.contextd_url,
-            "service": health.get("service", "awnix-contextd"),
-            "uptime_s": health.get("uptime_s"),
-            "subscribers": health.get("subscribers"),
-        }
-        if c_ok and isinstance(ctx, dict):
-            out["active_app"] = ctx.get("active_app")
-            out["workspace"] = ctx.get("workspace")
-            out["mic_busy"] = bool(ctx.get("mic_busy"))
-        return out
+
+        ok, code, health, err = (False, 0, None, "unix scheme")
+        if not self.contextd_url.startswith("unix://"):
+            ok, code, health, err = self._http_json("GET", f"{self.contextd_url}/health")
+
+        if ok and isinstance(health, dict):
+            c_ok, _c_code, ctx, _c_err = self._http_json("GET", f"{self.contextd_url}/context")
+            out: Dict[str, Any] = {
+                "online": True,
+                "url": self.contextd_url,
+                "transport": "http",
+                "service": health.get("service", "awnix-contextd"),
+                "uptime_s": health.get("uptime_s"),
+                "subscribers": health.get("subscribers"),
+            }
+            if c_ok and isinstance(ctx, dict):
+                out["active_app"] = ctx.get("active_app")
+                out["workspace"] = ctx.get("workspace")
+                out["mic_busy"] = bool(ctx.get("mic_busy"))
+            return out
+
+        sock_path = self._resolve_contextd_sock()
+        if sock_path and Path(sock_path).exists():
+            u_ok, u_code, u_health, u_err = self._unix_http_json("GET", sock_path, "/health")
+            if (
+                u_ok
+                and isinstance(u_health, dict)
+                and (u_health.get("status") == "healthy" or u_health.get("ok") is True)
+            ):
+                c_ok, c_code, ctx, c_err = self._unix_http_json("GET", sock_path, "/context")
+                if c_ok and isinstance(ctx, dict) and ctx.get("ok") is True:
+                    state = ctx.get("state") if isinstance(ctx.get("state"), dict) else {}
+                    out = {
+                        "online": True,
+                        "url": f"unix://{sock_path}",
+                        "transport": "unix",
+                        "service": u_health.get("service", "aitherd-user"),
+                        "retired_tcp_port": ctx.get("retired_tcp_port", 9447),
+                        "uptime_s": u_health.get("uptime_s") if u_health.get("uptime_s") is not None else ctx.get("uptime_s"),
+                        "subscribers": u_health.get("subscribers") if u_health.get("subscribers") is not None else ctx.get("subscribers"),
+                        "active_app": ctx.get("active_app") or state.get("active_window"),
+                        "workspace": ctx.get("workspace") if ctx.get("workspace") is not None else state.get("workspace"),
+                        "mic_busy": bool(ctx.get("mic_busy") if "mic_busy" in ctx else state.get("mic_busy")),
+                    }
+                    return out
+                return {
+                    "online": False,
+                    "url": f"unix://{sock_path}",
+                    "status": c_code or u_code,
+                    "error": c_err or "invalid /context response",
+                }
+            if self.contextd_url.startswith("unix://"):
+                return {"online": False, "url": f"unix://{sock_path}", "status": u_code, "error": u_err}
+
+        return {"online": False, "url": self.contextd_url, "status": code, "error": err}
 
     def _probe_mission_control(self) -> Dict[str, Any]:
         if not self.mission_control_url:
