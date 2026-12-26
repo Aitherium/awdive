@@ -5,6 +5,7 @@ import json
 import os
 import re
 import socket
+import socketserver
 import sys
 import tempfile
 import threading
@@ -15,11 +16,16 @@ from pathlib import Path
 from typing import Any, Dict, List, Tuple
 from unittest import mock
 
+REPO_ROOT = Path(__file__).resolve().parent.parent
 LIB_DIR = Path.home() / ".local" / "lib"
-if str(LIB_DIR) not in sys.path:
+if (REPO_ROOT / "awdive" / "omnivision_neurons.py").is_file():
+    if str(REPO_ROOT) not in sys.path:
+        sys.path.insert(0, str(REPO_ROOT))
+elif str(LIB_DIR) not in sys.path:
     sys.path.insert(0, str(LIB_DIR))
 
 from awdive import daemon as daemon_mod
+from awdive import omnivision_neurons as omnivision_neurons_mod
 from awdive.omnivision_neurons import (
     OmniVisionNeuronBridge,
     _resolve_pillar_neuron,
@@ -441,14 +447,112 @@ class TestOmniVisionNeuronBridge(unittest.TestCase):
         self.assertTrue(r_status["integrations"]["probed"])
         self.assertGreaterEqual(r_status["integrations"]["stats"]["pulses_emitted"], 5)
 
+    def test_contextd_unix_socket_fallback_and_event_post(self) -> None:
+        uds_requests: List[Dict[str, Any]] = []
+        uds_lock = threading.Lock()
+        uds_context_ok = True
+
+        class UnixHandler(BaseHTTPRequestHandler):
+            def log_message(self, _fmt: str, *_args: Any) -> None:
+                return
+
+            def _handle(self, method: str) -> None:
+                path = self.path.split("?", 1)[0]
+                n = int(self.headers.get("Content-Length") or "0")
+                raw = self.rfile.read(n) if n > 0 else b""
+                body = json.loads(raw.decode("utf-8")) if raw else {}
+                with uds_lock:
+                    uds_requests.append({"method": method, "path": path, "body": body})
+                if method == "GET" and path == "/health":
+                    self._send(200, {"status": "healthy", "service": "aitherd-user", "uptime_s": 42.0, "subscribers": 1})
+                elif method == "GET" and path == "/context":
+                    self._send(
+                        200,
+                        {
+                            "ok": uds_context_ok,
+                            "retired_tcp_port": 9447,
+                            "subscribers": 1,
+                            "state": {"active_window": "foot", "workspace": "2", "mic_busy": True},
+                        },
+                    )
+                elif method == "POST" and path == "/context/event":
+                    self._send(200, {"ok": True, "event": {"seq": len(uds_requests)}})
+                else:
+                    self._send(404, {"ok": False})
+
+            def _send(self, code: int, obj: Dict[str, Any]) -> None:
+                raw = json.dumps(obj).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_GET(self) -> None:
+                self._handle("GET")
+
+            def do_POST(self) -> None:
+                self._handle("POST")
+
+        class UnixHTTPServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+            daemon_threads = True
+
+        sock_path = self.root / "user.sock"
+        srv = UnixHTTPServer(str(sock_path), UnixHandler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        dead_port = _unused_port()
+        dead_url = f"http://127.0.0.1:{dead_port}"
+        try:
+            with mock.patch.object(omnivision_neurons_mod, "DEFAULT_CONTEXTD_URL", dead_url), \
+                 mock.patch.dict(os.environ, {"AITHERD_USER_SOCK": str(sock_path)}, clear=False):
+                br = OmniVisionNeuronBridge(
+                    contextd_url=dead_url,
+                    mission_control_url=self.mc_srv.url,
+                    agent_url=self.agent_srv.url,
+                    awdesk_url=self.desk_srv.url,
+                    observations_path=self.obs_path,
+                    state_path=self.state_path,
+                    daemon_token_path=self.tok_path,
+                    http_timeout_s=0.5,
+                )
+                try:
+                    probe = br.probe_integrations()
+                    self.assertTrue(probe["ok"])
+                    ctx_svc = probe["services"]["contextd"]
+                    self.assertTrue(ctx_svc["online"])
+                    self.assertEqual(ctx_svc["service"], "aitherd-user")
+                    self.assertEqual(ctx_svc["retired_tcp_port"], 9447)
+                    self.assertEqual(ctx_svc["active_app"], "foot")
+                    self.assertEqual(ctx_svc["workspace"], "2")
+                    self.assertTrue(ctx_svc["mic_busy"])
+
+                    obs_res = br.emit_omnivision_observation("vision", "UDS contextd check")
+                    self.assertTrue(obs_res["contextd_ok"])
+                    pulse_res = br.emit_neuron_pulse("vision", "window_context", 0.7, "UDS pulse")
+                    self.assertTrue(pulse_res["targets"]["contextd"]["ok"])
+
+                    uds_context_ok = False
+                    bad_probe = br._probe_contextd()
+                    self.assertFalse(bad_probe["online"])
+                finally:
+                    br.close()
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        posted = [r for r in uds_requests if r["method"] == "POST" and r["path"] == "/context/event"]
+        self.assertEqual(len(posted), 2)
+
     def test_moat_guard_no_private_ips_or_hardcoded_user_paths(self) -> None:
         private_ip_re = re.compile(r"\b100\.64\.\d+\.\d+\b")
         hardcoded_home_re = re.compile(r"/(?:var/)?home/[a-zA-Z0-9._-]+")
 
+        pkg_dir = REPO_ROOT / "awdive" if (REPO_ROOT / "awdive" / "omnivision_neurons.py").is_file() else (LIB_DIR / "awdive")
         files = [
-            LIB_DIR / "awdive" / "omnivision_neurons.py",
-            LIB_DIR / "awdive" / "daemon.py",
-            Path.home() / ".local" / "bin" / "awdive",
+            pkg_dir / "omnivision_neurons.py",
+            pkg_dir / "daemon.py",
+            (REPO_ROOT / "bin" / "awdive") if (REPO_ROOT / "bin" / "awdive").is_file() else (Path.home() / ".local" / "bin" / "awdive"),
             Path(__file__).resolve(),
         ]
         for path in files:
