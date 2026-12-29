@@ -23,7 +23,18 @@ _LIVE_ENGINE = _LIVE_LIB / "awdive" / "agent_engine.py"
 
 
 def _load_modules() -> Tuple[Any, Any, Any]:
-    """Load (config, agent_engine, ScreenFrame), preferring ~/.local/lib/awdive when present."""
+    """Load (config, agent_engine, ScreenFrame), preferring repo/worktree when present."""
+    root = Path(__file__).resolve().parents[1]
+    if (root / "awdive" / "agent_engine.py").is_file():
+        tests_dir = str(Path(__file__).resolve().parent)
+        if tests_dir not in sys.path:
+            sys.path.insert(0, tests_dir)
+        from _pkg_isolation import ensure_worktree_pkg
+
+        ensure_worktree_pkg("awdive/agent_engine.py")
+        import awdive.agent_engine as ae_mod
+        import awdive.config as cfg_mod
+        return cfg_mod, ae_mod, ae_mod.ScreenFrame
     if _LIVE_ENGINE.is_file():
         pkg_dir = _LIVE_LIB / "awdive"
         existing_cfg = sys.modules.get("awdive.config")

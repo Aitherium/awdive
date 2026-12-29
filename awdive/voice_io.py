@@ -499,7 +499,7 @@ class VoiceIO:
             pass
 
     def _resolve_tier_tts_profile(self) -> Tuple[str, float]:
-        """Resolve (voice_id, speed) from active OS tier desktop.json when available."""
+        """Resolve (voice_id, speed) from active OS tier configs (newest mtime wins)."""
         tier_defaults = {
             "hearth": ("chatterbox:hearth", 0.96),
             "aitheros": ("chatterbox:aither", 1.08),
@@ -509,26 +509,69 @@ class VoiceIO:
         aliases = {
             "home": "hearth",
             "homeos": "hearth",
+            "home os": "hearth",
             "hearth": "hearth",
             "family": "hearth",
+            "seed": "hearth",
+            "aither-hearth": "hearth",
+            "hearth-family": "hearth",
             "aither": "aitheros",
             "aitheros": "aitheros",
+            "aither os": "aitheros",
+            "classic": "aitheros",
             "pro": "aitheros",
+            "workstation": "aitheros",
             "uprize": "uprizeos",
             "uprizeos": "uprizeos",
+            "uprize os": "uprizeos",
+            "uprise": "uprizeos",
             "enterprise": "uprizeos",
+            "activity": "uprizeos",
+            "spatial": "uprizeos",
             "fairies": "fairies",
+            "fairiesos": "fairies",
+            "fairies os": "fairies",
+            "fairies.space": "fairies",
             "hpc": "fairies",
             "cluster": "fairies",
+            "server": "fairies",
         }
         try:
-            h = self._tier_home_dir or Path.home()
-            for cand in (h / ".config" / "awnix" / "desktop.json", h / ".config" / "aither" / "desktop.json"):
-                if cand.is_file():
+            h = Path(self._tier_home_dir) if self._tier_home_dir is not None else Path.home()
+            env_tf = (
+                str(os.environ.get("AWSETTINGS_OS_TIER_FILE") or "").strip()
+                if self._tier_home_dir is None
+                else ""
+            )
+            tf = Path(env_tf).expanduser() if env_tf else (h / ".aither" / "os-tier.json")
+            sources = (
+                (3, "tier", tf),
+                (2, "desktop", h / ".config" / "aither" / "desktop.json"),
+                (1, "desktop", h / ".config" / "awnix" / "desktop.json"),
+            )
+            candidates: List[Tuple[int, int, str, Path]] = []
+            for prio, kind, cand in sources:
+                try:
+                    if cand.is_file():
+                        candidates.append((cand.stat().st_mtime_ns, prio, kind, cand))
+                except OSError:
+                    continue
+            candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+            for _mt_ns, _prio, kind, cand in candidates:
+                try:
                     doc = json.loads(cand.read_text(encoding="utf-8", errors="replace"))
-                    if isinstance(doc, dict) and doc.get("ui_shell"):
-                        tid = aliases.get(str(doc["ui_shell"]).strip().lower(), "aitheros")
+                    if not isinstance(doc, dict):
+                        continue
+                    if kind == "tier":
+                        raw = doc.get("tier") or doc.get("os_tier") or doc.get("ui_shell")
+                    else:
+                        raw = doc.get("ui_shell") or doc.get("tier") or doc.get("ui_mode")
+                    if raw:
+                        key = re.sub(r"\s+", " ", str(raw).strip().lower())
+                        tid = aliases.get(key, "aitheros")
                         return tier_defaults[tid]
+                except (OSError, ValueError):
+                    continue
         except Exception:
             pass
         return ("aither", 1.0)

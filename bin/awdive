@@ -27,10 +27,17 @@ CLI:
   awdive esc-tap                      # global Esc×2 abort handler (Hyprland submap)
   awdive privacy [on|off|toggle]      # get or toggle Privacy Shield masking
   awdive scope [window|active|clear]  # get or set window-scoped capture
+  awdive context [--fresh] [--goal G] # capture bounded ContextEnvelope v1
+  awdive context-pin [win|clear]      # pin or freeze active context window/note
+  awdive context-reset [--all]        # reset rolling session context & pins
+  awdive ledger [--limit N]           # inspect recent ActionLedger entries
+  awdive rollback                     # safely undo latest undoable action
+  awdive os-control "<cmd>"           # run deterministic OS control with read-back
+  awdive usage | quotas               # inspect per-model/tier token usage & quotas
   awdive status                       # print live daemon & vision backend status
   awdive integrations                 # probe OmniVision, contextd, Six Pillars/Neurons, agent & awdesk
   awdive omnivision [--limit N]       # read (or --push) OmniVision observations & watch state
-  awdive swarm "<goal>"               # hand off complex goals to local Neuron Swarm / A2A / agent
+  awdive swarm "<goal>"               # hand off complex goals to Neuron Swarm / MicroSec / Swarm10K/100K
   awdive settings [key=val ...]       # read or persist ~/.config/awnix/awdive.json
   awdive --self-test                  # run live Wayland input, capture, vision & theme checks
 """
@@ -73,8 +80,12 @@ def _ensure_system_python() -> None:
 
 _ensure_system_python()
 
+REPO_ROOT = Path(__file__).resolve().parent.parent
 LIB_DIR = Path.home() / ".local" / "lib"
-if str(LIB_DIR) not in sys.path:
+if (REPO_ROOT / "awdive" / "__init__.py").is_file():
+    if str(REPO_ROOT) not in sys.path:
+        sys.path.insert(0, str(REPO_ROOT))
+elif str(LIB_DIR) not in sys.path:
     sys.path.insert(0, str(LIB_DIR))
 
 from awdive import __version__
@@ -425,6 +436,34 @@ def main(argv: List[str]) -> int:
     sub.add_parser("status")
     sub.add_parser("health")
     sub.add_parser("integrations")
+    sub.add_parser("usage")
+    sub.add_parser("quotas")
+
+    pctx = sub.add_parser("context")
+    pctx.add_argument("--fresh", action="store_true", help="Force fresh context envelope capture")
+    pctx.add_argument("--goal", default="", help="Optional goal for element relevance ranking")
+    pctx.add_argument("--max-tokens", type=int, default=0, help="Override context token budget")
+
+    pcpin = sub.add_parser("context-pin")
+    pcpin.add_argument("target", nargs="?", default="", help="Window class to pin, 'active', or 'clear'")
+    pcpin.add_argument("--note", default="", help="Optional pinned operator note")
+    pcpin.add_argument("--file", dest="pin_file", default="", help="Optional pinned file path")
+    pcpin.add_argument("--frozen", action="store_true", help="Freeze envelope TTL until unpinned")
+    pcpin.add_argument("--clear", action="store_true", help="Clear all context pins")
+
+    pcrst = sub.add_parser("context-reset")
+    pcrst.add_argument("--clear-pins", action="store_true")
+    pcrst.add_argument("--clear-ledger", action="store_true")
+    pcrst.add_argument("--all", action="store_true", help="Clear pins and ActionLedger as well")
+
+    pled = sub.add_parser("ledger")
+    pled.add_argument("--limit", type=int, default=20)
+
+    sub.add_parser("rollback")
+
+    posc = sub.add_parser("os-control")
+    posc.add_argument("command", nargs="*")
+    posc.add_argument("--state", action="store_true", help="Read current OS control state")
 
     pov = sub.add_parser("omnivision")
     pov.add_argument("--limit", type=int, default=5, help="Number of recent observations to read")
@@ -435,11 +474,12 @@ def main(argv: List[str]) -> int:
     psw.add_argument(
         "--route",
         default="auto",
-        choices=["auto", "a2a", "agent", "harness", "fusion"],
-        help="Preferred Neuron Swarm / awsh / harness / Copilot Fusion route",
+        choices=["auto", "a2a", "agent", "harness", "fusion", "microsec", "swarm10k", "swarm100k"],
+        help="Preferred Neuron Swarm / awsh / harness / Copilot Fusion / MicroSec / Swarm10K / Swarm100K route",
     )
     psw.add_argument("--spirit", default=None, help="Optional spirit neuron target for A2A dispatch")
     psw.add_argument("--mode", default=None, help="Optional A2A mesh routing mode (a2a_mesh|local_5070)")
+    psw.add_argument("--triage", action="store_true", help="Run MicroSec pre-triage before swarm dispatch")
     psw.add_argument("goal", nargs="+")
 
     pp = sub.add_parser("privacy")
@@ -702,6 +742,8 @@ def main(argv: List[str]) -> int:
             sw_payload["spirit"] = args.spirit
         if args.mode:
             sw_payload["mode"] = args.mode
+        if args.triage:
+            sw_payload["triage"] = True
         try:
             res = _send_ipc(sw_payload, timeout=45.0)
             if not res.get("ok") and "unknown action" in str(res.get("error") or ""):
@@ -712,6 +754,7 @@ def main(argv: List[str]) -> int:
                         route=args.route,
                         spirit=args.spirit,
                         mode=args.mode,
+                        triage=bool(args.triage),
                     ),
                 }
         except OSError:
@@ -722,8 +765,96 @@ def main(argv: List[str]) -> int:
                     route=args.route,
                     spirit=args.spirit,
                     mode=args.mode,
+                    triage=bool(args.triage),
                 ),
             }
+    elif cmd == "context":
+        ctx_payload: Dict[str, Any] = {"action": "context", "fresh": bool(args.fresh)}
+        if args.goal:
+            ctx_payload["goal"] = args.goal
+        if args.max_tokens and args.max_tokens > 0:
+            ctx_payload["max_tokens"] = int(args.max_tokens)
+        try:
+            res = _send_ipc(ctx_payload, timeout=3.0)
+            if not res.get("ok") and "unknown action" in str(res.get("error") or ""):
+                from awdive.context_manager import ContextManager
+                res = {"ok": True, "action": "context", **ContextManager(cfg=load_config()).capture_envelope(fresh=True, goal=args.goal)}
+        except OSError:
+            from awdive.context_manager import ContextManager
+            res = {"ok": True, "action": "context", **ContextManager(cfg=load_config()).capture_envelope(fresh=True, goal=args.goal)}
+    elif cmd == "context-pin":
+        cp_payload: Dict[str, Any] = {"action": "context_pin"}
+        tgt = (args.target or "").strip()
+        if args.clear or tgt.lower() in ("clear", "off", "none", "reset"):
+            cp_payload["clear"] = True
+        else:
+            if tgt.lower() == "active":
+                cp_payload["active"] = True
+            elif tgt:
+                cp_payload["window"] = tgt
+            if args.note:
+                cp_payload["note"] = args.note
+            if args.pin_file:
+                cp_payload["file"] = args.pin_file
+            if args.frozen:
+                cp_payload["frozen"] = True
+        res = _ensure_daemon_or_send(cp_payload)
+    elif cmd == "context-reset":
+        res = _ensure_daemon_or_send({
+            "action": "context_reset",
+            "clear_pins": bool(args.clear_pins or args.all),
+            "clear_ledger": bool(args.clear_ledger or args.all),
+        })
+    elif cmd == "ledger":
+        res = _ensure_daemon_or_send({"action": "ledger", "limit": max(1, int(args.limit))})
+    elif cmd == "rollback":
+        res = _ensure_daemon_or_send({"action": "rollback"})
+    elif cmd == "os-control":
+        if args.state or not args.command:
+            try:
+                res = _send_ipc({"action": "os_control_state"}, timeout=2.0)
+                if not res.get("ok") and "unknown action" in str(res.get("error") or ""):
+                    from awdive.os_control import get_os_control_state
+                    res = {"action": "os_control_state", **get_os_control_state()}
+            except OSError:
+                from awdive.os_control import get_os_control_state
+                res = {"action": "os_control_state", **get_os_control_state()}
+        else:
+            cmd_txt = " ".join(args.command).strip()
+            try:
+                res = _send_ipc({"action": "os_control", "command": cmd_txt}, timeout=3.0)
+                if not res.get("ok") and "unknown action" in str(res.get("error") or ""):
+                    from awdive.os_control import execute_os_control, parse_os_control
+                    parsed = parse_os_control(cmd_txt)
+                    res = (
+                        {"action": "os_control", **execute_os_control(parsed)}
+                        if parsed
+                        else {"ok": False, "action": "os_control", "error": "unmatched os_control command"}
+                    )
+            except OSError:
+                from awdive.os_control import execute_os_control, parse_os_control
+                parsed = parse_os_control(cmd_txt)
+                res = (
+                    {"action": "os_control", **execute_os_control(parsed)}
+                    if parsed
+                    else {"ok": False, "action": "os_control", "error": "unmatched os_control command"}
+                )
+    elif cmd == "usage":
+        try:
+            res = _send_ipc({"action": "usage"}, timeout=2.0)
+            if not res.get("ok") and "unknown action" in str(res.get("error") or ""):
+                res = {"ok": True, "action": "usage", "total_requests": 0, "total_tokens": 0, "by_key": {}}
+        except OSError:
+            res = {"ok": True, "action": "usage", "total_requests": 0, "total_tokens": 0, "by_key": {}}
+    elif cmd == "quotas":
+        try:
+            res = _send_ipc({"action": "quotas"}, timeout=2.0)
+            if not res.get("ok") and "unknown action" in str(res.get("error") or ""):
+                from awdive.telemetry import probe_quotas
+                res = {"action": "quotas", **probe_quotas()}
+        except OSError:
+            from awdive.telemetry import probe_quotas
+            res = {"action": "quotas", **probe_quotas()}
     elif cmd in ("status", "health"):
         try:
             res = _send_ipc({"action": cmd})

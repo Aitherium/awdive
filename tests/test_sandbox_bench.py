@@ -14,26 +14,15 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 from unittest import mock
 
-_LOCAL_LIB = (Path.home() / ".local" / "lib").resolve()
-_REPO_ROOT = Path(__file__).resolve().parents[1]
+_TESTS_DIR = str(Path(__file__).resolve().parent)
+if _TESTS_DIR not in sys.path:
+    sys.path.insert(0, _TESTS_DIR)
+
+from _pkg_isolation import REPO_ROOT as _REPO_ROOT, ensure_worktree_pkg, preferred_bin_path  # noqa: E402
 
 
 def _ensure_live_pkg() -> None:
-    lib_str = str(_LOCAL_LIB)
-    if (_LOCAL_LIB / "awdive" / "sandbox_dive.py").exists():
-        if lib_str in sys.path:
-            sys.path.remove(lib_str)
-        sys.path.insert(0, lib_str)
-        for mod_name in list(sys.modules):
-            if mod_name == "awdive" or mod_name.startswith("awdive."):
-                mod = sys.modules.get(mod_name)
-                mod_file = getattr(mod, "__file__", None) or ""
-                try:
-                    resolved = str(Path(mod_file).resolve()) if mod_file else ""
-                except OSError:
-                    resolved = ""
-                if not resolved.startswith(lib_str + "/"):
-                    sys.modules.pop(mod_name, None)
+    ensure_worktree_pkg("awdive/sandbox_dive.py")
 
 
 _ensure_live_pkg()
@@ -53,7 +42,7 @@ def _load_bench_module() -> Any:
 
 
 def _load_cli_module() -> Any:
-    cli_path = Path.home() / ".local" / "bin" / "awdive"
+    cli_path = preferred_bin_path()
     loader = importlib.machinery.SourceFileLoader("awdive_cli_v12", str(cli_path))
     spec = importlib.util.spec_from_loader(loader.name, loader)
     assert spec is not None

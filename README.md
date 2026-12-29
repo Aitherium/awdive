@@ -1,8 +1,22 @@
 # awdive
 
-**Sovereign, real-time voice-and-vision computer use for `awnix`, `AitherOS`, `UprizeOS`, and Hyprland Wayland.**
+**Sovereign, real-time voice-and-vision computer use for `HomeOS`, `AitherOS`, `UprizeOS`, `FAIRIES`, and Hyprland Wayland.**
 
-`awdive` (formerly `AitherDive`) is an open-source (Apache-2.0) Linux/Wayland counterpart to macOS-only real-time desktop agents like OpenAI Skydive — running locally on your own hardware, with zero root permissions, zero cloud lock-in, 0-ms local instant command grammar, 3-tier hard-deny safety gating, pointer-free AT-SPI Background Mode, streaming line execution with `StreamGuard`, Six Clocks JSONL telemetry + `awdive replay`, a native `awdive mcp` server, fail-closed `FrameGuard` scope-leak verification, persistent multi-turn prefix-KV streaming, adaptive local-first EMA latency routing, fast native Wayland screencopy with dirty-tile delta fast-path crops, AT-SPI 2.0 + live Browser CDP DOM grounding, native **OmniVision + Neuron Swarms** telemetry and delegation, per-monitor click-through annotations, full-duplex streaming voice barge-in, off-screen Sandbox Dive execution, Privacy Shield credential redaction, global `Esc`×2 & physical-mouse takeover, and automatic DarkGlass theme synchronization across `awnix`, `AitherOS`, and `UprizeOS`.
+`awdive` (formerly `AitherDive`) is an open-source (Apache-2.0) Linux/Wayland counterpart to macOS-only real-time desktop agents like OpenAI Skydive — running locally on your own hardware, with zero root permissions, zero cloud lock-in, bounded `ContextEnvelope v1` (`aither.context.v1`) memory & secret scrubbing, task-complexity & 4-tier OS model routing (`aither.model_route.v1`), deterministic Voice-First OS Control with read-back verification (`aither.os_control.v1`), per-model/per-tier usage & quota telemetry, MicroSec & Swarm10K/100K microagent triage, 0-ms local instant command grammar, 3-tier hard-deny safety gating, pointer-free AT-SPI Background Mode, streaming line execution with `StreamGuard`, Six Clocks JSONL telemetry + `awdive replay`, a native `awdive mcp` server (7 tools), fail-closed `FrameGuard` scope-leak verification, persistent multi-turn prefix-KV streaming, adaptive local-first EMA latency routing, fast native Wayland screencopy with dirty-tile delta fast-path crops, AT-SPI 2.0 + live Browser CDP DOM grounding, native **OmniVision + Neuron Swarms** telemetry and delegation, per-monitor click-through annotations, full-duplex streaming voice barge-in, off-screen Sandbox Dive execution, Privacy Shield credential redaction, global `Esc`×2 & physical-mouse takeover, and automatic DarkGlass theme synchronization across `HomeOS`, `AitherOS`, `UprizeOS`, and `FAIRIES`.
+
+## What's New in v2.2.0
+
+- **Bounded Multi-Step `ContextEnvelope v1` (`context_manager.py`, `agent_engine.py`, `daemon.py`, `mcp_server.py`, `bin/awdive`):** Replaces unbounded turn lists with canonical `aither.context.v1` envelopes (`session_id`, `os_tier`, `workspace_id`, `active_window`, `active_verb`, `<=6` `recent_steps`, `token_budget`, `privacy_tier`, `scrubbed: true`, `<=4000`-char `summary`, `updated_at`), per-call nonce fencing, inline secret scrubbing on open windows/UI elements/clipboard, session rotation on new tasks to prevent stale bleed, `ActionLedger` verification + safe `rollback`, and MCP `awdive_context` + `context` propagation across `/context`, `/context/pin`, `/context/reset`, `/ledger`, and `/rollback`.
+- **Sovereign Model Routing v2 (`model_router.py`, `agent_engine.py`, `config.py`):** Classifies task complexity (`quick_control`, `voice_turn`, `vision_grounding`, `ui_synthesis`, `deep_reasoning`) and OS tier (`~/.aither/os-tier.json` + `desktop.json`), checks live `awzeal` `/v1/gpu/lease` & `/health` capacity, preserves EMA latency (`α=0.35`) and 90 s cooldown demotions with single-slot grounder dedup and `aithercore-14b-omni` discovery, and emits `aither.model_route.v1` receipts on `/status` and voice/CLI switches.
+- **4-Tier Voice-First OS Control Split (`os_control.py`, `instant_grammar.py`, `safety_gate.py`, `voice_io.py`, `daemon.py`):** Intercepts spoken and instant OS configuration, `awnix-mmo-hotbar` Action Bar, `awnix-control-center`, `ContextEnvelope`, and `ModelRouter` commands deterministically (`<20 ms`, zero VLM tax) with 4-tier policy gating, real transport execution, immediate read-back verification (`aither.os_control.v1`), mic-floor locking, and tier-tuned TTS replies (`POST /os-control`, `GET /os-control/state`).
+- **Usage & Quota Telemetry (`telemetry.py`, `agent_engine.py`, `daemon.py`):** Thread-safe `UsageQuotaTracker` recording per-`(model, os_tier, lane_kind)` prompt/completion/total tokens, error rates, and local `$0.00` vs. cloud USD estimates, paired with fail-soft `AitherQuota` (`:8139`) and `Fusion` (`:8150`) probing via `GET /usage`, `GET /quotas`, `/telemetry`, and `/status`.
+- **Microagent Swarms & Triage (`omnivision_neurons.py`, `daemon.py`, `bin/awdive`):** Adds `awzeal-microsec` triage (`POST /swarm/triage`, `--route microsec`), `Swarm10K`/`Swarm100K` edge microagent dispatch (`--route swarm10k|swarm100k`), `GET /swarm/status` plane probing (`adk_harness`, `fusion`, `microsec`), and live `awxr` (`:9455`) integration probing.
+- **HUD Showcase Polish & Hermetic Test Isolation (`overlay_hud.py`, `agent_engine.py`, `tests/`):** Syncs HUD `📌 Pin Context` state, OS tier, and undoable ledger count in real time; isolates `awxr :9455` probing across both `pytest` and `unittest` runners.
+
+### Verification Receipts (v2.2.0)
+
+- Hermetic test suite (`unittest` + `pytest` across `ContextEnvelope v1`, `model_router`, `os_control`, `UsageQuotaTracker`, `MicroSec`/`Swarm10K`/`Swarm100K`, `MCP` 7-tool surface, and moat guards): **100% PASS** (`env -u PYTEST_CURRENT_TEST python3 -m unittest discover -s tests -v` and `env -u PYTEST_CURRENT_TEST pytest -q`).
+- Offline benchmarks: **OSWorld-Lite 10/10 PASS** (`python3 bench/osworld_lite.py --offline`) and **AitherDesktop 7/7 PASS** (`python3 bench/aitherdesktop_bench.py --offline`).
 
 ## What's New in v2.1.0
 
@@ -146,12 +160,20 @@ awdive guide "highlight the active settings icon"     # live visual Guide/Tutor 
 awdive background "click Save without moving mouse"   # pointer-free AT-SPI Background Mode
 awdive instant "scroll down 3"                        # 0-ms local instant command (no LLM)
 awdive replay --limit 20                              # Six Clocks JSONL latency table
-awdive mcp                                            # native MCP JSON-RPC 2.0 server (stdio)
+awdive mcp                                            # native MCP JSON-RPC 2.0 server (stdio, 7 tools)
 awdive mcp --http --port 9453                         # Streamable HTTP MCP (requires AWDIVE_MCP_TOKEN)
+awdive context --fresh                                # capture bounded ContextEnvelope v1
+awdive context-pin active --frozen                    # pin & freeze focus context
+awdive context-reset --all                            # reset rolling session context & ledger
+awdive ledger --limit 20                              # inspect recent ActionLedger steps
+awdive rollback                                       # safely undo latest undoable step
+awdive os-control "set volume to 45%"                 # deterministic OS control with read-back
+awdive usage                                          # per-model / per-OS-tier token usage
+awdive quotas                                         # probe AitherQuota & Fusion usage
 awdive integrations                                   # live status of OmniVision + Neuron Swarms
 awdive omnivision --limit 5                           # inspect recent OmniVision observations
 awdive omnivision --push "user opened settings"       # emit observation to OmniVision + contextd
-awdive swarm "summarize today's build logs"           # delegate goal to Neuron Swarm / A2A / agent
+awdive swarm --route microsec "inspect payload"       # triage or delegate to A2A/awsh/Fusion/Swarm10K/100K
 awdive sandbox probe                                  # read-only probe of off-screen sandbox backends
 awdive sandbox status|stop                            # inspect or tear down active sandbox
 awdive bench --live-guide                             # run AitherDesktop 8-metric benchmark
@@ -165,7 +187,7 @@ awdive settings cursor_speed=smooth overlay_color=auto
 awdive --self-test                                    # live Wayland, capture & IPC proof
 ```
 
-HTTP API on `http://127.0.0.1:9452`: `GET /health`, `GET /status`, `GET /settings`, `GET /observe`, `GET /telemetry`, `GET /integrations`, `GET/POST /omnivision`, `POST /swarm`, `GET/POST /privacy`, `GET/POST /scope`, `GET/POST /sandbox`, `POST /toggle`, `POST /run`, `POST /guide`, `POST /background`, `POST /instant`, `POST /annotate`, `POST /clear`, `POST /stop`, `POST /esc-tap`, `POST /settings`.
+HTTP API on `http://127.0.0.1:9452`: `GET /health`, `GET /status`, `GET /settings`, `GET /observe`, `GET /telemetry`, `GET /usage`, `GET /quotas`, `GET /context`, `GET /ledger`, `GET /os-control/state`, `GET /swarm/status`, `GET /integrations`, `GET/POST /omnivision`, `POST /swarm`, `POST /swarm/triage`, `POST /os-control`, `POST /context/pin`, `POST /context/reset`, `POST /rollback`, `GET/POST /privacy`, `GET/POST /scope`, `GET/POST /sandbox`, `POST /toggle`, `POST /run`, `POST /guide`, `POST /background`, `POST /instant`, `POST /annotate`, `POST /clear`, `POST /stop`, `POST /esc-tap`, `POST /settings`.
 
 ## Tests & Benchmarks
 

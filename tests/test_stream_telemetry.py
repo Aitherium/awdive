@@ -24,7 +24,21 @@ _LIVE_ENGINE = _LIVE_LIB / "awdive" / "agent_engine.py"
 
 def _load_modules() -> Tuple[Any, Any, Any, Any, Any, Any]:
     """Load (telemetry, agent_engine, ScreenFrame, instant_grammar, safety_gate, atspi_tree),
-    preferring ~/.local/lib/awdive when present (matching test_v2_streaming.py)."""
+    preferring repo/worktree when present."""
+    root = Path(__file__).resolve().parents[1]
+    if (root / "awdive" / "agent_engine.py").is_file():
+        tests_dir = str(Path(__file__).resolve().parent)
+        if tests_dir not in sys.path:
+            sys.path.insert(0, tests_dir)
+        from _pkg_isolation import ensure_worktree_pkg
+
+        ensure_worktree_pkg("awdive/agent_engine.py")
+        import awdive.agent_engine as ae_mod
+        import awdive.atspi_tree as atspi_mod
+        import awdive.instant_grammar as ig_mod
+        import awdive.safety_gate as sg_mod
+        import awdive.telemetry as tel_mod
+        return (tel_mod, ae_mod, ae_mod.ScreenFrame, ig_mod, sg_mod, atspi_mod)
     if _LIVE_ENGINE.is_file():
         pkg_dir = _LIVE_LIB / "awdive"
         existing_ae = sys.modules.get("awdive.agent_engine")
@@ -445,7 +459,8 @@ class TestSSEStreamingAndFallback(unittest.TestCase):
                 "data: [DONE]\n\n",
             ]
 
-            with mock.patch.object(eng.stream, "start"), \
+            with mock.patch.object(agent_engine, "_try_awxr_spatial_command", return_value=None), \
+                 mock.patch.object(eng.stream, "start"), \
                  mock.patch.object(eng.stream, "stop"), \
                  mock.patch.object(eng.stream, "get_latest", return_value=fr), \
                  mock.patch.object(
@@ -503,7 +518,8 @@ class TestInstantFastPathAndSafetyGateIntegration(unittest.TestCase):
             eng = _make_engine(telemetry_dir=Path(td))
             fr = _make_frame(active_window={"class": "chromium", "title": "Docs"})
 
-            with mock.patch.object(eng.stream, "start"), \
+            with mock.patch.object(agent_engine, "_try_awxr_spatial_command", return_value=None), \
+                 mock.patch.object(eng.stream, "start"), \
                  mock.patch.object(eng.stream, "stop"), \
                  mock.patch.object(eng.stream, "get_latest", return_value=fr), \
                  mock.patch.object(eng, "_call_vision_model") as mock_vlm:

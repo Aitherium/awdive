@@ -12,17 +12,14 @@ from pathlib import Path
 from typing import List, Optional
 from unittest import mock
 
-_LIVE_VOICE_IO = Path.home() / ".local" / "lib" / "awdive" / "voice_io.py"
-if _LIVE_VOICE_IO.is_file():
-    _spec = importlib.util.spec_from_file_location("_live_awnix_voice_io", str(_LIVE_VOICE_IO))
-    assert _spec is not None and _spec.loader is not None
-    voice_io = importlib.util.module_from_spec(_spec)
-    _spec.loader.exec_module(voice_io)
-else:
-    _ROOT = Path(__file__).resolve().parents[1]
-    if str(_ROOT) not in sys.path:
-        sys.path.insert(0, str(_ROOT))
-    from awdive import voice_io  # type: ignore[no-redef]
+_ROOT = Path(__file__).resolve().parents[1]
+_TESTS_DIR = str(Path(__file__).resolve().parent)
+if _TESTS_DIR not in sys.path:
+    sys.path.insert(0, _TESTS_DIR)
+from _pkg_isolation import ensure_worktree_pkg  # noqa: E402
+
+ensure_worktree_pkg("awdive/voice_io.py")
+from awdive import voice_io  # type: ignore[no-redef]
 
 
 def _make_pcm_chunk(amplitude: int, duration_s: float = 0.1, sample_rate: int = 16000) -> bytes:
@@ -548,8 +545,9 @@ class TestMicStopAndCancelRegression(unittest.TestCase):
         self.assertFalse(hud.is_mic_active)
 
     def test_hud_show_and_focus_idle_callback_returns_false(self) -> None:
+        wt_hud = Path(__file__).resolve().parents[1] / "awdive" / "overlay_hud.py"
         live_hud = Path.home() / ".local" / "lib" / "awdive" / "overlay_hud.py"
-        hud_path = live_hud if live_hud.is_file() else (Path(__file__).resolve().parents[1] / "awdive" / "overlay_hud.py")
+        hud_path = wt_hud if wt_hud.is_file() else live_hud
         hud_src = hud_path.read_text(encoding="utf-8")
         self.assertNotIn("GLib.idle_add(self._entry.grab_focus)", hud_src)
         self.assertIn("self._entry.grab_focus(), False", hud_src)

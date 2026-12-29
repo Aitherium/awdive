@@ -8,8 +8,12 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
+_TESTS_DIR = str(Path(__file__).resolve().parent)
+if _TESTS_DIR not in sys.path:
+    sys.path.insert(0, _TESTS_DIR)
+from _pkg_isolation import ensure_worktree_pkg  # noqa: E402
+
+ensure_worktree_pkg()
 
 from awdive.agent_engine import _extract_json_obj, is_high_risk_action
 from awdive.config import hex_to_rgb01, load_config, load_os_theme, save_config

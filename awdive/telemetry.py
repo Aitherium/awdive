@@ -17,10 +17,14 @@ Also records `line` (first token -> newline) and `total` (frame captured -> disp
 """
 from __future__ import annotations
 
+import http.client
 import json
 import os
+import ssl
+import sys
 import threading
 import time
+import urllib.parse
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -424,3 +428,242 @@ def format_replay_table(records: Sequence[Dict[str, Any]]) -> str:
     lines.append("")
     lines.append("Summary (ms): " + " | ".join(summary_bits))
     return "\n".join(lines)
+
+
+def _is_loopback_endpoint(endpoint: str) -> bool:
+    u = str(endpoint or "").strip().lower()
+    if not u:
+        return True
+    if u.startswith("unix://"):
+        return True
+    try:
+        host = (urllib.parse.urlparse(u).hostname or "").strip().lower()
+    except Exception:
+        return False
+    return host in ("127.0.0.1", "localhost", "::1")
+
+
+def _is_test_runner_unmocked() -> bool:
+    if os.environ.get("AWDIVE_TEST_LIVE_QUOTAS"):
+        return False
+    if os.environ.get("PYTEST_CURRENT_TEST") or os.environ.get("AWDIVE_TEST_OFFLINE") or os.environ.get("AITHER_TEST_OFFLINE"):
+        return True
+    if "unittest" in sys.modules:
+        try:
+            import unittest
+            frame = sys._getframe(1)
+            depth = 0
+            while frame is not None and depth < 32:
+                if isinstance(frame.f_locals.get("self"), unittest.TestCase):
+                    return True
+                mod_name = str(frame.f_globals.get("__name__") or "")
+                if mod_name.startswith("tests.") or mod_name.startswith("test_"):
+                    return True
+                frame = frame.f_back
+                depth += 1
+        except Exception:
+            pass
+    return False
+
+
+class UsageQuotaTracker:
+    """Thread-safe per-(model, os_tier, lane_kind) token, request, error, and cost telemetry."""
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._buckets: Dict[tuple[str, str, str], Dict[str, Any]] = {}
+        self._started_at = time.time()
+
+    def reset(self) -> None:
+        with self._lock:
+            self._buckets.clear()
+            self._started_at = time.time()
+
+    def record(
+        self,
+        model: str,
+        endpoint: str = "",
+        os_tier: str = "aitheros",
+        *,
+        prompt_tokens: int = 0,
+        completion_tokens: int = 0,
+        total_tokens: int = 0,
+        ok: bool = True,
+        latency_ms: float = 0.0,
+        estimated_usd: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        mod_clean = str(model or "unknown").strip() or "unknown"
+        tier_clean = str(os_tier or "aitheros").strip().lower() or "aitheros"
+        is_local = _is_loopback_endpoint(endpoint)
+        lane_kind = "local" if is_local else "cloud"
+
+        p_tok = max(0, int(prompt_tokens or 0))
+        c_tok = max(0, int(completion_tokens or 0))
+        t_tok = max(0, int(total_tokens or (p_tok + c_tok)))
+        lat = max(0.0, float(latency_ms or 0.0))
+
+        if estimated_usd is not None:
+            cost = max(0.0, float(estimated_usd))
+        elif is_local:
+            cost = 0.0
+        else:
+            # Conservative nominal estimate for cloud requests when provider omits cost
+            cost = round((p_tok * 0.0000005) + (c_tok * 0.0000015), 6)
+
+        key = (mod_clean, tier_clean, lane_kind)
+        with self._lock:
+            b = self._buckets.get(key)
+            if b is None:
+                b = {
+                    "key": f"{mod_clean}|{tier_clean}|{lane_kind}",
+                    "model": mod_clean,
+                    "os_tier": tier_clean,
+                    "lane_kind": lane_kind,
+                    "is_local": is_local,
+                    "requests": 0,
+                    "errors": 0,
+                    "prompt_tokens": 0,
+                    "completion_tokens": 0,
+                    "total_tokens": 0,
+                    "estimated_usd": 0.0,
+                    "_latency_sum_ms": 0.0,
+                    "avg_latency_ms": 0.0,
+                }
+                self._buckets[key] = b
+            b["requests"] += 1
+            if not ok:
+                b["errors"] += 1
+            b["prompt_tokens"] += p_tok
+            b["completion_tokens"] += c_tok
+            b["total_tokens"] += t_tok
+            b["estimated_usd"] = round(float(b["estimated_usd"]) + cost, 6)
+            b["_latency_sum_ms"] += lat
+            b["avg_latency_ms"] = round(b["_latency_sum_ms"] / b["requests"], 1)
+            return {k: v for k, v in b.items() if not k.startswith("_")}
+
+    def summary(self) -> Dict[str, Any]:
+        with self._lock:
+            rows = [
+                {k: v for k, v in b.items() if not k.startswith("_")}
+                for b in self._buckets.values()
+            ]
+            total_req = sum(r["requests"] for r in rows)
+            total_err = sum(r["errors"] for r in rows)
+            total_p = sum(r["prompt_tokens"] for r in rows)
+            total_c = sum(r["completion_tokens"] for r in rows)
+            total_t = sum(r["total_tokens"] for r in rows)
+            local_req = sum(r["requests"] for r in rows if r["is_local"])
+            cloud_req = sum(r["requests"] for r in rows if not r["is_local"])
+            usd = round(sum(float(r["estimated_usd"]) for r in rows), 6)
+            by_key = {r["key"]: r for r in rows}
+            return {
+                "ok": True,
+                "started_at": round(self._started_at, 3),
+                "total_requests": total_req,
+                "total_errors": total_err,
+                "total_prompt_tokens": total_p,
+                "total_completion_tokens": total_c,
+                "total_tokens": total_t,
+                "local_requests": local_req,
+                "cloud_requests": cloud_req,
+                "estimated_usd": usd,
+                "sovereign_pct": round((local_req / total_req) * 100.0, 1) if total_req else 100.0,
+                "by_key": by_key,
+            }
+
+
+def _http_get_json_failsoft(url: str, timeout_s: float = 0.35) -> tuple[bool, int, Any, str]:
+    parsed = urllib.parse.urlparse(str(url or ""))
+    host = parsed.hostname
+    if not host:
+        return (False, 0, None, "invalid URL")
+    is_https = parsed.scheme.lower() == "https"
+    port = parsed.port or (443 if is_https else 80)
+    path = parsed.path or "/"
+    if parsed.query:
+        path = f"{path}?{parsed.query}"
+    ctx = None
+    if is_https:
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+    conn: Optional[http.client.HTTPConnection] = None
+    try:
+        if is_https:
+            conn = http.client.HTTPSConnection(host, port, timeout=float(timeout_s), context=ctx)
+        else:
+            conn = http.client.HTTPConnection(host, port, timeout=float(timeout_s))
+        conn.request("GET", path, headers={"Accept": "application/json"})
+        resp = conn.getresponse()
+        code = int(getattr(resp, "status", 200) or 200)
+        raw = resp.read(131072).decode("utf-8", errors="replace") or "{}"
+        if not (200 <= code < 300):
+            return (False, code, None, f"HTTP {code}")
+        return (True, code, json.loads(raw), "")
+    except Exception as exc:
+        return (False, 0, None, str(exc))
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def probe_quotas(
+    *,
+    quota_url: Optional[str] = None,
+    fusion_url: Optional[str] = None,
+    tenant_id: str = "default",
+    timeout_s: float = 0.35,
+    allow_in_tests: bool = False,
+) -> Dict[str, Any]:
+    """Fail-soft probe of AitherQuota (:8139), Fusion usage (:8150/v1/fusion/usage), and cloud spend."""
+    q_base = str(quota_url or os.environ.get("AITHER_QUOTA_URL") or "http://127.0.0.1:8139").strip().rstrip("/")
+    f_base = str(fusion_url or os.environ.get("AITHER_FUSION_URL") or "http://127.0.0.1:8150").strip().rstrip("/")
+    tenant = str(tenant_id or "default").strip() or "default"
+
+    if not allow_in_tests and _is_test_runner_unmocked():
+        return {
+            "ok": True,
+            "tenant_id": tenant,
+            "aither_quota": {"online": False, "url": q_base, "skipped_in_test": True},
+            "fusion_usage": {"online": False, "url": f_base, "skipped_in_test": True},
+            "cloud_spend": {"online": False, "url": f_base, "skipped_in_test": True},
+        }
+
+    q_ok, q_code, q_body, q_err = _http_get_json_failsoft(
+        f"{q_base}/quota/usage/{urllib.parse.quote(tenant)}", timeout_s=timeout_s
+    )
+    f_ok, f_code, f_body, f_err = _http_get_json_failsoft(
+        f"{f_base}/v1/fusion/usage", timeout_s=timeout_s
+    )
+    c_ok, c_code, c_body, c_err = _http_get_json_failsoft(
+        f"{f_base}/cloud/spend?hours=24", timeout_s=timeout_s
+    )
+
+    return {
+        "ok": True,
+        "tenant_id": tenant,
+        "aither_quota": {
+            "online": bool(q_ok and isinstance(q_body, dict)),
+            "url": q_base,
+            "status": q_code,
+            "data": q_body if isinstance(q_body, dict) else None,
+            **({"error": q_err} if q_err and not q_ok else {}),
+        },
+        "fusion_usage": {
+            "online": bool(f_ok and isinstance(f_body, dict)),
+            "url": f_base,
+            "status": f_code,
+            "data": f_body if isinstance(f_body, dict) else None,
+            **({"error": f_err} if f_err and not f_ok else {}),
+        },
+        "cloud_spend": {
+            "online": bool(c_ok and isinstance(c_body, dict)),
+            "url": f_base,
+            "status": c_code,
+            "data": c_body if isinstance(c_body, dict) else None,
+            **({"error": c_err} if c_err and not c_ok else {}),
+        },
+    }

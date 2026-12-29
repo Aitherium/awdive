@@ -24,10 +24,13 @@ import shutil
 import subprocess
 import threading
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Deque, Dict, List, Mapping, Optional, Sequence, Tuple
 
 CONTEXT_SCHEMA = "aither.context.v1"
+MAX_CONTEXT_SUMMARY_CHARS = 4000
+MAX_RECENT_STEPS = 6
 DEFAULT_TTL_MS = 2000
 DEFAULT_FASTEST_BUDGET = 900
 DEFAULT_BALANCED_BUDGET = 1800
@@ -169,6 +172,12 @@ def normalize_tier(raw: Any, default: str = "aitheros") -> str:
     return TIER_ALIASES.get(key, default)
 
 
+def to_canonical_os_tier(tier: Any) -> str:
+    """Map internal tier (`hearth` | `aitheros` | `uprizeos` | `fairies`) to canonical OS tier."""
+    norm = normalize_tier(tier)
+    return "homeos" if norm == "hearth" else norm
+
+
 def read_active_tier(home: Optional[Path] = None) -> str:
     """Resolve active OS tier from desktop.json (~/.config/awnix/desktop.json & ~/.config/aither/desktop.json, newest wins)."""
     h = Path(home) if home is not None else Path.home()
@@ -233,6 +242,20 @@ def detect_secret_text(text: str) -> Optional[str]:
         if rx.search(text):
             return label
     return None
+
+
+def scrub_inline_secrets(text: str) -> Tuple[str, bool]:
+    """Scrub secret patterns inline while preserving surrounding non-secret context."""
+    raw = str(text or "")
+    if not raw:
+        return ("", False)
+    cleaned = raw
+    had_secret = False
+    for _label, rx in _SECRET_PATTERNS:
+        if rx.search(cleaned):
+            had_secret = True
+            cleaned = rx.sub("[REDACTED]", cleaned)
+    return (cleaned, had_secret)
 
 
 def _clipboard_secret_marker_path(override: Optional[Path] = None) -> Path:
@@ -478,7 +501,9 @@ def dedup_and_rank_elements(
             if w <= 0 or h <= 0:
                 continue
             role = re.sub(r"\s+", "-", str(el.get("role") or el.get("tag") or "widget").strip().lower())[:24] or "widget"
-            name = re.sub(r"\s+", " ", str(el.get("name") or "").strip()).replace('"', "'")[:40]
+            raw_name = re.sub(r"\s+", " ", str(el.get("name") or "").strip()).replace('"', "'")[:120]
+            scrubbed_name, had_sec = scrub_inline_secrets(raw_name)
+            name = "[REDACTED]" if had_sec else scrubbed_name[:40]
             rec: Dict[str, Any] = {
                 "src": src_name,
                 "role": role,
@@ -493,6 +518,11 @@ def dedup_and_rank_elements(
     for ocr_raw in (ocr or ()):
         parsed = _parse_ocr_item(ocr_raw)
         if parsed is not None:
+            ocr_name, ocr_sec = scrub_inline_secrets(str(parsed.get("name") or ""))
+            if ocr_sec:
+                parsed["name"] = "[REDACTED]"
+            else:
+                parsed["name"] = ocr_name[:40]
             raw_candidates.append(parsed)
 
     dropped: Dict[str, int] = {"atspi": 0, "dom": 0, "ocr": 0}
@@ -628,7 +658,7 @@ class ActionLedger:
         pre = dict(pre_state or {})
         undoable, undo_hint = _infer_undo_hint(action, pre)
         kind = str(action.get("type") or "unknown").strip().lower()
-        target = str(
+        raw_target = str(
             action.get("label")
             or action.get("target")
             or action.get("keys")
@@ -636,6 +666,20 @@ class ActionLedger:
             or (f"#{action.get('el')}" if action.get("el") else "")
             or str(action.get("text") or "")[:36]
         ).strip()
+        clean_target, _ = scrub_inline_secrets(raw_target)
+        pre_cls = str(pre.get("app_class") or "")
+        pre_title_raw = str(pre.get("title") or "")
+        if is_sensitive_window_meta(pre_cls, pre_title_raw) or detect_secret_text(pre_title_raw):
+            pre_title = "[REDACTED]"
+        else:
+            pre_title, _ = scrub_inline_secrets(pre_title_raw)
+            pre_title = pre_title[:80]
+        pre_clip_raw = str(pre.get("clipboard_safe_text") or "")
+        if detect_secret_text(pre_clip_raw):
+            pre_clip = ""
+        else:
+            pre_clip, _ = scrub_inline_secrets(pre_clip_raw)
+            pre_clip = pre_clip[:400]
         with self._lock:
             self._seq += 1
             idx = self._seq
@@ -646,7 +690,7 @@ class ActionLedger:
                     "run_id": int(run_id),
                     "step": int(step),
                     "type": kind,
-                    "target": target[:80],
+                    "target": clean_target[:80],
                     "summary": "",
                     "status": "running",
                     "verified": False,
@@ -658,10 +702,10 @@ class ActionLedger:
                     "rolled_back": False,
                     "pre_state": {
                         "workspace": str(pre.get("workspace") or ""),
-                        "app_class": str(pre.get("app_class") or ""),
-                        "title": str(pre.get("title") or "")[:80],
+                        "app_class": pre_cls,
+                        "title": pre_title,
                         "clipboard_sha": str(pre.get("clipboard_sha") or ""),
-                        "clipboard_safe_text": str(pre.get("clipboard_safe_text") or "")[:400],
+                        "clipboard_safe_text": pre_clip,
                     },
                 }
             )
@@ -677,12 +721,13 @@ class ActionLedger:
         post_state: Optional[Dict[str, Any]] = None,
     ) -> Optional[Dict[str, Any]]:
         post = dict(post_state or {})
+        clean_summary, _ = scrub_inline_secrets(str(summary or ""))
         with self._lock:
             for rec in reversed(self._entries):
                 if rec["idx"] != idx:
                     continue
                 rec["status"] = str(status or "ok")
-                rec["summary"] = str(summary or "")[:140]
+                rec["summary"] = clean_summary[:140]
                 if delta_pct is not None:
                     rec["delta_pct"] = round(float(delta_pct), 2)
                 pre = rec.get("pre_state") or {}
@@ -732,10 +777,26 @@ class ActionLedger:
             post_state=post_state,
         )
 
-    def recent(self, limit: int = 12, *, include_pre_state: bool = False) -> List[Dict[str, Any]]:
+    def latest_seq(self) -> int:
+        with self._lock:
+            return int(self._seq)
+
+    def recent(
+        self,
+        limit: int = 12,
+        *,
+        include_pre_state: bool = False,
+        run_id: Optional[int] = None,
+        min_seq: int = 0,
+    ) -> List[Dict[str, Any]]:
         cap = max(1, min(int(limit or 12), MAX_LEDGER_ENTRIES))
         with self._lock:
-            rows = list(self._entries)[-cap:]
+            rows = [
+                r
+                for r in self._entries
+                if (min_seq <= 0 or int(r.get("idx") or 0) > min_seq)
+                and (run_id is None or int(r.get("run_id") or 0) == int(run_id))
+            ][-cap:]
         out: List[Dict[str, Any]] = []
         for r in rows:
             item = {k: v for k, v in r.items() if include_pre_state or k != "pre_state"}
@@ -821,8 +882,10 @@ class SessionCompactor:
             self._summary_items.clear()
 
     def record_turn(self, user_summary: str, assistant_summary: str) -> None:
-        u_clean = re.sub(r"\s+", " ", str(user_summary or "")).strip()[:600]
-        a_clean = re.sub(r"\s+", " ", str(assistant_summary or "")).strip()[:400]
+        u_clean, _ = scrub_inline_secrets(re.sub(r"\s+", " ", str(user_summary or "")).strip())
+        a_clean, _ = scrub_inline_secrets(re.sub(r"\s+", " ", str(assistant_summary or "")).strip())
+        u_clean = u_clean[:600]
+        a_clean = a_clean[:400]
         with self._lock:
             self._turns.append({"user": u_clean, "assistant": a_clean})
             while len(self._turns) > self.max_turns:
@@ -856,7 +919,7 @@ class ContextManager:
         home: Optional[Path] = None,
         ttl_ms: int = DEFAULT_TTL_MS,
     ) -> None:
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._bridge = bridge
         self._cfg = cfg if cfg is not None else {}
         self._home = home
@@ -870,28 +933,67 @@ class ContextManager:
             "frozen": False,
         }
         self._external_context: Dict[str, Any] = {}
+        self._external_context_consumed: bool = False
+        self._preserve_external_once: bool = False
+        self._session_ledger_seq: int = 0
         self._last_envelope: Optional[Dict[str, Any]] = None
         self._last_captured_ts: float = 0.0
+        self._session_id: str = f"sess-{secrets.token_hex(6)}"
+        self._active_verb: str = "idle"
+
+    def set_active_verb(self, verb: str) -> str:
+        clean = re.sub(r"[^a-zA-Z0-9._:-]+", "", str(verb or "").strip().lower())[:32] or "idle"
+        with self._lock:
+            self._active_verb = clean
+            self._last_envelope = None
+        return clean
+
+    def start_session(
+        self,
+        *,
+        active_verb: str = "drive",
+        clear_external: bool = True,
+        run_id: Optional[int] = None,
+    ) -> str:
+        """Rotate session_id and clear compactor/stale external context for a new non-steering task."""
+        new_sid = f"sess-{secrets.token_hex(6)}"
+        clean_verb = re.sub(r"[^a-zA-Z0-9._:-]+", "", str(active_verb or "drive").strip().lower())[:32] or "drive"
+        with self._lock:
+            self._session_id = new_sid
+            self._active_verb = clean_verb
+            if self._preserve_external_once:
+                self._preserve_external_once = False
+            elif clear_external or self._external_context_consumed:
+                self._external_context.clear()
+                self._external_context_consumed = False
+            self._session_ledger_seq = self.ledger.latest_seq()
+            self._last_envelope = None
+            self._last_captured_ts = 0.0
+        self.compactor.reset()
+        return new_sid
 
     def update_cfg(self, cfg: Dict[str, Any]) -> None:
         with self._lock:
             self._cfg = dict(cfg)
 
+    def _pins_snapshot_locked(self) -> Dict[str, Any]:
+        return {
+            "window": str(self._pins.get("window") or ""),
+            "notes": list(self._pins.get("notes") or []),
+            "files": list(self._pins.get("files") or []),
+            "frozen": bool(self._pins.get("frozen", False)),
+        }
+
     def get_pins(self) -> Dict[str, Any]:
         with self._lock:
-            return {
-                "window": str(self._pins.get("window") or ""),
-                "notes": list(self._pins.get("notes") or []),
-                "files": list(self._pins.get("files") or []),
-                "frozen": bool(self._pins.get("frozen", False)),
-            }
+            return self._pins_snapshot_locked()
 
     def pin(self, updates: Mapping[str, Any]) -> Dict[str, Any]:
         with self._lock:
             if updates.get("clear"):
                 self._pins = {"window": "", "notes": [], "files": [], "frozen": False}
                 self._last_envelope = None
-                return self.get_pins()
+                return self._pins_snapshot_locked()
             if "window" in updates:
                 self._pins["window"] = str(updates.get("window") or "").strip()[:120]
             if "frozen" in updates:
@@ -914,34 +1016,92 @@ class ContextManager:
             if isinstance(updates.get("files"), list):
                 self._pins["files"] = [str(f).strip()[:260] for f in updates["files"][:8] if str(f).strip()]
             self._last_envelope = None
-        return self.get_pins()
+            return self._pins_snapshot_locked()
 
     def reset(self, *, clear_pins: bool = False, clear_ledger: bool = False) -> Dict[str, Any]:
         with self._lock:
             self._external_context.clear()
+            self._external_context_consumed = False
+            self._preserve_external_once = False
             self._last_envelope = None
             self._last_captured_ts = 0.0
+            self._session_id = f"sess-{secrets.token_hex(6)}"
+            self._active_verb = "idle"
             if clear_pins:
                 self._pins = {"window": "", "notes": [], "files": [], "frozen": False}
         self.compactor.reset()
         if clear_ledger:
             self.ledger.clear()
+        with self._lock:
+            self._session_ledger_seq = 0 if clear_ledger else self.ledger.latest_seq()
         return {
             "ok": True,
             "reset": True,
+            "session_id": self._session_id,
             "pins": self.get_pins(),
             "ledger_count": len(self.ledger.recent(MAX_LEDGER_ENTRIES)),
         }
 
-    def merge_external_context(self, ext_ctx: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
+    def merge_external_context(
+        self,
+        ext_ctx: Optional[Mapping[str, Any]],
+        *,
+        preserve_on_next_start: bool = False,
+    ) -> Dict[str, Any]:
         """Safely ingest caller-provided context (from Action Bar / Voice / A2UI) with redaction."""
         if not isinstance(ext_ctx, Mapping):
             return {}
         clean: Dict[str, Any] = {}
-        if ext_ctx.get("tier"):
-            clean["tier"] = normalize_tier(ext_ctx.get("tier"))
+        raw_tier = ext_ctx.get("tier") or ext_ctx.get("os_tier")
+        if raw_tier:
+            clean["tier"] = normalize_tier(raw_tier)
+            clean["os_tier"] = to_canonical_os_tier(clean["tier"])
         if ext_ctx.get("source_surface"):
             clean["source_surface"] = str(ext_ctx["source_surface"]).strip()[:32]
+        if ext_ctx.get("workspace_id") is not None and str(ext_ctx.get("workspace_id")).strip():
+            clean["workspace_id"] = str(ext_ctx["workspace_id"]).strip()[:48]
+        if ext_ctx.get("active_verb"):
+            verb = re.sub(r"[^a-zA-Z0-9._:-]+", "", str(ext_ctx["active_verb"]).strip().lower())[:32]
+            if verb:
+                clean["active_verb"] = verb
+        if ext_ctx.get("session_id"):
+            sid = re.sub(r"[^a-zA-Z0-9._:-]+", "", str(ext_ctx["session_id"]).strip())[:64]
+            if sid:
+                clean["session_id"] = sid
+        if isinstance(ext_ctx.get("active_window"), Mapping):
+            ew = ext_ctx["active_window"]
+            ew_cls = str(ew.get("app_id") or ew.get("class") or "").strip()[:64]
+            ew_raw_title = str(ew.get("title") or "").strip()[:140]
+            if is_sensitive_window_meta(ew_cls, ew_raw_title) or detect_secret_text(ew_raw_title):
+                ew_title = "[REDACTED]"
+            else:
+                ew_title, _ = scrub_inline_secrets(ew_raw_title)
+            clean["active_window"] = {
+                "id": str(ew.get("id") or "").strip()[:64],
+                "title": ew_title,
+                "app_id": ew_cls,
+                "backend": str(ew.get("backend") or "wayland-hyprland").strip()[:32],
+            }
+        if isinstance(ext_ctx.get("recent_steps"), list):
+            steps_clean: List[Dict[str, Any]] = []
+            for item in list(ext_ctx["recent_steps"])[-MAX_RECENT_STEPS:]:
+                if isinstance(item, Mapping):
+                    t_txt, _ = scrub_inline_secrets(str(item.get("target") or "")[:64])
+                    s_txt, _ = scrub_inline_secrets(str(item.get("summary") or item.get("target") or "")[:140])
+                    steps_clean.append(
+                        {
+                            "type": str(item.get("type") or "step")[:32],
+                            "target": t_txt[:64],
+                            "summary": s_txt,
+                            "status": str(item.get("status") or "ok")[:24],
+                        }
+                    )
+                elif item is not None:
+                    s_txt, _ = scrub_inline_secrets(str(item)[:140])
+                    if s_txt:
+                        steps_clean.append({"type": "step", "summary": s_txt, "status": "ok"})
+            if steps_clean:
+                clean["recent_steps"] = steps_clean[-MAX_RECENT_STEPS:]
         if isinstance(ext_ctx.get("pins"), Mapping):
             self.pin(ext_ctx["pins"])
         notes: List[str] = []
@@ -959,6 +1119,11 @@ class ContextManager:
             clean["notes"] = notes
         with self._lock:
             self._external_context = clean
+            self._external_context_consumed = False
+            self._preserve_external_once = bool(preserve_on_next_start)
+            if "active_verb" in clean:
+                self._active_verb = clean["active_verb"]
+            self._last_envelope = None
         return clean
 
     def _read_user_bus_state(self) -> Dict[str, Any]:
@@ -1005,8 +1170,11 @@ class ContextManager:
                 return cached
             cfg_snap = dict(self._cfg)
             ext_snap = dict(self._external_context)
+            sess_id = str(ext_snap.get("session_id") or self._session_id)
+            active_verb = str(ext_snap.get("active_verb") or self._active_verb or "idle")
 
         tier = normalize_tier(tier_override or ext_snap.get("tier") or read_active_tier(self._home))
+        os_tier_canonical = to_canonical_os_tier(tier)
         policy = TIER_CONTEXT_POLICIES.get(tier, TIER_CONTEXT_POLICIES["aitheros"])
         shield_on = True if policy.get("privacy_locked") else bool(cfg_snap.get("privacy_mask", True))
         scope_win = str(pins.get("window") or cfg_snap.get("scope_window") or "").strip()
@@ -1020,8 +1188,15 @@ class ContextManager:
             aw = dict(frame.active_window)
         elif isinstance(active_window, dict):
             aw = dict(active_window)
+        elif isinstance(ext_snap.get("active_window"), dict):
+            ew = ext_snap["active_window"]
+            aw = {
+                "address": ew.get("id", ""),
+                "title": ew.get("title", ""),
+                "class": ew.get("app_id", ""),
+            }
 
-        app_class = str(aw.get("class") or aw.get("initialClass") or "").strip()
+        app_class = str(aw.get("class") or aw.get("initialClass") or aw.get("app_id") or "").strip()
         raw_title = str(aw.get("title") or "").strip()
         if not app_class and bus_state.get("active_window"):
             raw_aw = str(bus_state.get("active_window") or "")
@@ -1031,8 +1206,12 @@ class ContextManager:
                 app_class = raw_aw
 
         sensitive = shield_on and is_sensitive_window_meta(app_class, raw_title)
-        title = "[REDACTED]" if sensitive else raw_title[:140]
-        workspace = str(aw.get("workspace") or bus_state.get("workspace") or "").strip()
+        if sensitive:
+            title = "[REDACTED]"
+        else:
+            scrubbed_title, _ = scrub_inline_secrets(raw_title)
+            title = scrubbed_title[:140]
+        workspace = str(ext_snap.get("workspace_id") or aw.get("workspace") or bus_state.get("workspace") or "").strip()
         at = aw.get("at") if isinstance(aw.get("at"), (list, tuple)) and len(aw.get("at")) >= 2 else [0, 0]
         sz = aw.get("size") if isinstance(aw.get("size"), (list, tuple)) and len(aw.get("size")) >= 2 else [0, 0]
         pid = int(aw.get("pid") or 0) if str(aw.get("pid") or "").isdigit() else 0
@@ -1092,13 +1271,46 @@ class ContextManager:
             "dims": [int(getattr(frame, "width", 0) or 0), int(getattr(frame, "height", 0) or 0)] if frame is not None else [0, 0],
         }
 
-        recent_actions = self.ledger.recent(6)
+        eff_run_id = int(run_id) if int(run_id or 0) > 0 else None
+        with self._lock:
+            min_seq = int(self._session_ledger_seq)
+        recent_actions = self.ledger.recent(
+            MAX_RECENT_STEPS,
+            run_id=eff_run_id,
+            min_seq=min_seq,
+        )
+        recent_steps: List[Dict[str, Any]] = (
+            list(recent_actions[-MAX_RECENT_STEPS:])
+            if recent_actions
+            else list(ext_snap.get("recent_steps") or [])[-MAX_RECENT_STEPS:]
+        )
         compacted = self.compactor.compacted_summary()
+        compacted_safe, _ = scrub_inline_secrets(compacted)
         meta_tokens = (
-            estimate_tokens(f"{app_class} {title} {workspace} {clip_info['preview']} {sel_info['text']} {compacted}")
+            estimate_tokens(f"{app_class} {title} {workspace} {clip_info['preview']} {sel_info['text']} {compacted_safe}")
             + sum(estimate_tokens(str(a.get("summary") or a.get("target") or "")) for a in recent_actions)
         )
         used_tokens = meta_tokens + el_tokens
+
+        updated_at = datetime.fromtimestamp(now, tz=timezone.utc).isoformat(timespec="milliseconds")
+        active_window_obj = {
+            "id": str(aw.get("address") or aw.get("id") or (pid if pid else "")),
+            "title": title,
+            "app_id": app_class,
+            "backend": "wayland-hyprland",
+        }
+        privacy_tier = str(policy.get("privacy_mode") or "operator_scoped")
+        summary_parts = [
+            f"[{os_tier_canonical}] verb={active_verb}",
+            f"ws={workspace or '-'}",
+            f"win={app_class or '-'}:{title[:60] if title else '-'}",
+            f"els={len(ui_elements)}",
+            f"steps={len(recent_steps)}",
+        ]
+        if compacted_safe:
+            summary_parts.append(f"progress={compacted_safe[:260]}")
+        summary_txt, _ = scrub_inline_secrets(" | ".join(summary_parts))
+        summary_txt = summary_txt[:MAX_CONTEXT_SUMMARY_CHARS]
 
         hash_basis = json.dumps(
             {
@@ -1117,13 +1329,24 @@ class ContextManager:
         envelope: Dict[str, Any] = {
             "schema": CONTEXT_SCHEMA,
             "envelope_id": f"ctx-{secrets.token_hex(4)}",
+            "session_id": sess_id,
+            "os_tier": os_tier_canonical,
+            "workspace_id": workspace,
+            "active_window": active_window_obj,
+            "active_verb": active_verb,
+            "recent_steps": recent_steps,
+            "token_budget": tok_budget,
+            "privacy_tier": privacy_tier,
+            "scrubbed": True,
+            "summary": summary_txt,
+            "updated_at": updated_at,
             "captured_at": round(now, 3),
             "ttl_ms": self.ttl_ms,
             "freshness_ms": int(max(0.0, (now - frame_ts) * 1000.0)) if frame_ts > 0 else 0,
             "content_hash": content_hash,
             "tier": tier,
             "tier_policy": policy,
-            "source_surface": str(source_surface or "awdive"),
+            "source_surface": str(ext_snap.get("source_surface") or source_surface or "awdive"),
             "privacy": {
                 "shield_enabled": shield_on,
                 "scope_window": scope_win,
@@ -1158,7 +1381,7 @@ class ContextManager:
             "session": {
                 "run_id": int(run_id),
                 "step": int(step),
-                "compacted_summary": compacted,
+                "compacted_summary": compacted_safe,
                 "recent_actions": recent_actions,
             },
             "budget": {
@@ -1173,6 +1396,8 @@ class ContextManager:
         with self._lock:
             self._last_envelope = envelope
             self._last_captured_ts = now
+            if ext_snap:
+                self._external_context_consumed = True
         return dict(envelope)
 
     def format_for_planner(
@@ -1241,29 +1466,37 @@ class ContextManager:
 
         if open_windows:
             win_cap = 5 if fastest else 8
-            w_strs = [
-                f"{str(w.get('class') or '')[:18]}:{str(w.get('title') or '')[:24]}(ws{w.get('ws', '')})"
-                for w in list(open_windows)[:win_cap]
-                if isinstance(w, dict)
-            ]
+            w_strs = []
+            for w in list(open_windows)[:win_cap]:
+                if not isinstance(w, dict):
+                    continue
+                w_cls = str(w.get("class") or "")[:18]
+                w_raw_title = str(w.get("title") or "")
+                if is_sensitive_window_meta(w_cls, w_raw_title) or detect_secret_text(w_raw_title):
+                    w_title = "[REDACTED]"
+                else:
+                    w_title, _ = scrub_inline_secrets(w_raw_title)
+                    w_title = w_title[:24]
+                w_strs.append(f"{w_cls}:{w_title}(ws{w.get('ws', '')})")
             if w_strs:
                 untrusted_blocks.append("Windows: " + ", ".join(w_strs))
 
         # Ranked & budgeted UI elements
-        ui_els = envelope.get("ui_elements") or []
+        ui_els = list(envelope.get("ui_elements") or [])
+        el_strs: List[str] = []
         if ui_els:
-            formatted_els: List[str] = []
             for el in ui_els:
                 if el.get("src") == "ocr" and isinstance(el.get("center"), (list, tuple)) and len(el["center"]) >= 2:
-                    formatted_els.append(f'"{el["name"]}"@({el["center"][0]},{el["center"][1]})')
+                    el_strs.append(f'"{el["name"]}"@({el["center"][0]},{el["center"][1]})')
                 else:
                     x, y, w, h = el["bbox"]
                     id_pref = f"#{el['id']} " if el.get("id") else ""
-                    formatted_els.append(f'{id_pref}[{el["role"]}] "{el["name"]}"@({x},{y},{w},{h})')
-            untrusted_blocks.append('UI elements (0..1000): ' + "; ".join(formatted_els))
+                    el_strs.append(f'{id_pref}[{el["role"]}] "{el["name"]}"@({x},{y},{w},{h})')
+            untrusted_blocks.append('UI elements (0..1000): ' + "; ".join(el_strs))
 
         if sel.get("text") and not sel.get("redacted"):
-            untrusted_blocks.append(f"Selection: {str(sel['text'])[:200]}")
+            sel_clean, _ = scrub_inline_secrets(str(sel["text"])[:200])
+            untrusted_blocks.append(f"Selection: {sel_clean}")
         if clipboard_note is not None and str(clipboard_note).strip():
             raw_cn = str(clipboard_note).strip()[:220]
             if "[REDACTED" in raw_cn:
@@ -1277,35 +1510,131 @@ class ContextManager:
             untrusted_blocks.append("Clipboard: [REDACTED BY PRIVACY SHIELD]")
 
         if omnivision_notes:
-            ov_clean = [str(x).strip()[:110] for x in omnivision_notes if str(x).strip()][:2]
+            ov_clean = [scrub_inline_secrets(str(x).strip()[:110])[0] for x in omnivision_notes if str(x).strip()][:2]
             if ov_clean:
                 untrusted_blocks.append("OmniVision: " + " | ".join(ov_clean))
 
+        fenced_idx: Optional[int] = None
         if untrusted_blocks:
             fenced = fence_untrusted("DESKTOP_CONTEXT", "\n".join(untrusted_blocks), nonce=nonce)
             if fenced:
+                fenced_idx = len(lines)
                 lines.append(fenced)
 
         if pins.get("notes"):
-            lines.append("Pinned notes: " + " | ".join(str(n)[:120] for n in pins["notes"][:3]))
+            safe_notes = [
+                neutralise_untrusted(scrub_inline_secrets(str(n))[0])[:120]
+                for n in pins["notes"][:3]
+            ]
+            lines.append("Pinned notes: " + " | ".join(safe_notes))
         if sess.get("compacted_summary"):
-            lines.append(f"Earlier progress: {sess['compacted_summary']}")
+            safe_comp = neutralise_untrusted(scrub_inline_secrets(str(sess["compacted_summary"]))[0])
+            lines.append(f"Earlier progress: {safe_comp}")
         recent_acts = sess.get("recent_actions") or []
         if recent_acts:
-            act_strs = [
-                f"{a.get('type')}:{a.get('target') or a.get('summary')}({'ok' if a.get('verified') else a.get('status')})"
-                for a in recent_acts[-4:]
-            ]
+            act_strs = []
+            for a in recent_acts[-4:]:
+                raw_act = str(a.get("target") or a.get("summary") or "")
+                clean_act = neutralise_untrusted(scrub_inline_secrets(raw_act)[0])
+                act_strs.append(f"{a.get('type')}:{clean_act}({'ok' if a.get('verified') else a.get('status')})")
             lines.append("Recent verified actions: " + " | ".join(act_strs))
         if steer_notes:
-            lines.append("REDIRECT NOW (prioritize immediately): " + " | ".join(str(s) for s in steer_notes))
+            safe_steer = [
+                neutralise_untrusted(scrub_inline_secrets(str(s))[0])
+                for s in steer_notes
+            ]
+            lines.append("REDIRECT NOW (prioritize immediately): " + " | ".join(safe_steer))
 
-        # Final safety trim to enforce hard token budget
+        # Final safety trim to enforce hard token budget AND <= 4000 chars
+        def _over_cap(cur_lines: Sequence[str]) -> bool:
+            tok = sum(estimate_tokens(ln) for ln in cur_lines)
+            chars = len("\n".join(cur_lines))
+            return tok > budget_max or chars > MAX_CONTEXT_SUMMARY_CHARS
+
+        dropped_extra = dict((envelope.get("budget") or {}).get("dropped") or {})
+        trimmed = False
+
+        # Step 1: Drop lowest-priority non-critical summary lines first
+        for prefix in ("Earlier progress:", "Recent verified actions:", "Pinned notes:", "Dirty regions"):
+            if not _over_cap(lines):
+                break
+            new_lines = [ln for ln in lines if not ln.startswith(prefix)]
+            if len(new_lines) != len(lines):
+                lines = new_lines
+                trimmed = True
+                if fenced_idx is not None:
+                    fenced_idx = next(
+                        (i for i, ln in enumerate(lines) if ln.startswith(f"=== DESKTOP_CONTEXT [{nonce}]")),
+                        None,
+                    )
+
+        # Step 2: Trim fenced untrusted_blocks cleanly (Windows -> trailing UI elements -> OmniVision -> Selection)
+        if _over_cap(lines) and fenced_idx is not None and untrusted_blocks:
+            cur_blocks = list(untrusted_blocks)
+            # 2a. Drop Windows line
+            if _over_cap(lines):
+                nb = [b for b in cur_blocks if not b.startswith("Windows: ")]
+                if len(nb) != len(cur_blocks):
+                    cur_blocks = nb
+                    trimmed = True
+                    lines[fenced_idx] = fence_untrusted("DESKTOP_CONTEXT", "\n".join(cur_blocks), nonce=nonce)
+            # 2b. Trim trailing UI elements incrementally
+            if _over_cap(lines) and el_strs:
+                trimmed_els = list(el_strs)
+                while trimmed_els and _over_cap(lines):
+                    trimmed_els.pop()
+                    dropped_extra["ui_trimmed"] = dropped_extra.get("ui_trimmed", 0) + 1
+                    trimmed = True
+                    cur_blocks = [b for b in cur_blocks if not b.startswith("UI elements (0..1000): ")]
+                    if trimmed_els:
+                        cur_blocks.append("UI elements (0..1000): " + "; ".join(trimmed_els))
+                    new_f = fence_untrusted("DESKTOP_CONTEXT", "\n".join(cur_blocks), nonce=nonce)
+                    lines[fenced_idx] = new_f if new_f else ""
+            # 2c. Drop OmniVision / Selection if still over
+            for blk_pref in ("OmniVision: ", "Selection: "):
+                if not _over_cap(lines):
+                    break
+                nb = [b for b in cur_blocks if not b.startswith(blk_pref)]
+                if len(nb) != len(cur_blocks):
+                    cur_blocks = nb
+                    trimmed = True
+                    new_f = fence_untrusted("DESKTOP_CONTEXT", "\n".join(cur_blocks), nonce=nonce)
+                    lines[fenced_idx] = new_f if new_f else ""
+            lines = [ln for ln in lines if ln]
+
+        # Step 3: Last-resort hard character/token clamp preserving Goal, Step, Scope, Privacy, REDIRECT NOW
+        if _over_cap(lines):
+            trimmed = True
+            keep_prefixes = ("Goal:", "Step:", "Scope:", "Privacy:", "REDIRECT NOW")
+            critical = [ln for ln in lines if ln.startswith(keep_prefixes)]
+            other = [ln for ln in lines if not ln.startswith(keep_prefixes)]
+            while other and _over_cap(critical + other):
+                other.pop()
+            lines = critical + other
+            if _over_cap(lines):
+                # Cap longest non-REDIRECT/Goal lines proportionally
+                max_c = min(MAX_CONTEXT_SUMMARY_CHARS, max(160, budget_max * 4))
+                clamped: List[str] = []
+                used_c = 0
+                for ln in lines:
+                    rem = max(0, max_c - used_c - (1 if clamped else 0))
+                    if rem <= 0:
+                        break
+                    if len(ln) > rem:
+                        clamped.append(ln[:rem])
+                        used_c += rem + (1 if clamped else 0)
+                    else:
+                        clamped.append(ln)
+                        used_c += len(ln) + (1 if clamped else 0)
+                lines = clamped
+
         total_tok = sum(estimate_tokens(ln) for ln in lines)
         budget_info = {
             "max_tokens": budget_max,
             "used_tokens": total_tok,
+            "used_chars": len("\n".join(lines)),
+            "trimmed": trimmed,
             "nonce": nonce,
-            "dropped": dict((envelope.get("budget") or {}).get("dropped") or {}),
+            "dropped": dropped_extra,
         }
         return lines, budget_info

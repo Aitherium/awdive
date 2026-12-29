@@ -27,6 +27,7 @@ import os
 import re
 import ssl
 import subprocess
+import sys
 import threading
 import time
 import urllib.error
@@ -36,6 +37,8 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
 
 from . import dom_bridge
+from . import model_router
+from . import os_control
 from . import telemetry
 from .config import load_config
 from .screen_stream import LiveScreenStream, ScreenFrame
@@ -139,6 +142,35 @@ AWXR_VOICE_CMD_URL = f"{AWXR_BASE_URL}/api/xr/voice/command"
 AWXR_CONTEXT_URL = f"{AWXR_BASE_URL}/api/xr/context"
 
 
+_TEST_WORKER_TIDS: set[int] = set()
+_TEST_WORKER_TIDS_LOCK = threading.Lock()
+
+
+def _is_test_runner_active() -> bool:
+    """Return True when running inside pytest, unittest, or offline test harness."""
+    if os.environ.get("PYTEST_CURRENT_TEST") or os.environ.get("AWDIVE_TEST_OFFLINE") or os.environ.get("AITHER_TEST_OFFLINE"):
+        return True
+    with _TEST_WORKER_TIDS_LOCK:
+        if threading.get_ident() in _TEST_WORKER_TIDS:
+            return True
+    if "unittest" in sys.modules:
+        try:
+            import unittest
+            frame = sys._getframe(1)
+            depth = 0
+            while frame is not None and depth < 36:
+                if isinstance(frame.f_locals.get("self"), unittest.TestCase):
+                    return True
+                mod_name = str(frame.f_globals.get("__name__") or "")
+                if mod_name.startswith("tests.") or mod_name.startswith("test_"):
+                    return True
+                frame = frame.f_back
+                depth += 1
+        except Exception:
+            pass
+    return False
+
+
 def _try_awxr_spatial_command(
     command: str,
     *,
@@ -157,7 +189,7 @@ def _try_awxr_spatial_command(
     if not endpoint:
         return None
     # Guard against live-daemon side effects during unit tests unless explicitly opted-in via url/env
-    if url is None and os.environ.get("PYTEST_CURRENT_TEST") and not os.environ.get("AWDIVE_TEST_LIVE_AWXR"):
+    if url is None and not os.environ.get("AWDIVE_TEST_LIVE_AWXR") and _is_test_runner_active():
         return None
     try:
         parsed = urllib.parse.urlsplit(endpoint)
@@ -761,7 +793,15 @@ def build_planner_context(
             lines.append("Recent steps:\n" + "\n".join(f"- {h}" for h in recent))
 
     if steer_notes:
-        lines.append("REDIRECT NOW (prioritize immediately): " + " | ".join(str(s) for s in steer_notes))
+        cm_mod = _get_context_manager_mod()
+        if cm_mod is not None and hasattr(cm_mod, "scrub_inline_secrets") and hasattr(cm_mod, "neutralise_untrusted"):
+            clean_steer = [
+                cm_mod.neutralise_untrusted(cm_mod.scrub_inline_secrets(str(s))[0])
+                for s in steer_notes
+            ]
+        else:
+            clean_steer = [str(s) for s in steer_notes]
+        lines.append("REDIRECT NOW (prioritize immediately): " + " | ".join(clean_steer))
 
     return lines
 
@@ -773,6 +813,26 @@ def _normalize_completions_url(url: str) -> str:
     if not u.endswith("/chat/completions"):
         u = u + ("/chat/completions" if u.endswith("/v1") else "/v1/chat/completions")
     return u
+
+
+def _extract_usage_dict(data: Dict[str, Any]) -> Dict[str, int]:
+    """Extract normalized `{prompt_tokens, completion_tokens, total_tokens}` from an OpenAI response."""
+    usage = data.get("usage") if isinstance(data, dict) else None
+    if not isinstance(usage, dict):
+        return {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+    try:
+        p = max(0, int(usage.get("prompt_tokens") or 0))
+    except (TypeError, ValueError):
+        p = 0
+    try:
+        c = max(0, int(usage.get("completion_tokens") or 0))
+    except (TypeError, ValueError):
+        c = 0
+    try:
+        t = max(0, int(usage.get("total_tokens") or (p + c)))
+    except (TypeError, ValueError):
+        t = p + c
+    return {"prompt_tokens": p, "completion_tokens": c, "total_tokens": t}
 
 
 def _extract_completion_text(data: Dict[str, Any]) -> Tuple[str, Optional[int]]:
@@ -1157,6 +1217,7 @@ KNOWN_ACTION_TYPES = frozenset({
     "say",
     "done",
     "confirm",
+    "os_control",
     "el_press",
     "el_type",
     "el_focus",
@@ -1954,6 +2015,13 @@ class AwdiveEngine:
         self._last_action_timing: Optional[telemetry.ActionTiming] = None
         self._pre_task_clipboard: str = ""
         self._last_copy_ran: bool = False
+        # v2.2 task/OS-tier model routing & usage/quota telemetry
+        self._os_tier: str = model_router.read_os_tier()
+        self._preferred_model_route: str = str(self.cfg.get("model_route_preference") or "auto").strip() or "auto"
+        self._last_model_route: Optional[Dict[str, Any]] = None
+        self._last_os_spoken: str = ""
+        self._test_runner_active: bool = _is_test_runner_active()
+        self._usage_tracker = telemetry.UsageQuotaTracker()
 
     def get_last_telemetry(self) -> Dict[str, Any]:
         """Return Six Clocks telemetry records and formatted replay table for the current or latest run."""
@@ -2112,6 +2180,7 @@ class AwdiveEngine:
         *,
         has_explicit_override: bool = False,
         include_cooled: bool = False,
+        respect_policy: bool = False,
         now: Optional[float] = None,
     ) -> List[Tuple[str, str]]:
         """Order `(url, model)` lanes with adaptive local-first EMA promotion and 90s demotion filtering."""
@@ -2145,6 +2214,11 @@ class AwdiveEngine:
             ema = ema_snap.get(pair)
             if cooled:
                 sort_key = (2, until, idx)
+            elif respect_policy:
+                if ema is not None and ema >= local_thresh:
+                    sort_key = (1, ema, idx)
+                else:
+                    sort_key = (0, float(idx), idx)
             elif is_local and ema is not None and ema < local_thresh:
                 sort_key = (0, ema, idx)
             elif is_local and ema is None and not has_explicit_override:
@@ -2248,7 +2322,91 @@ class AwdiveEngine:
                 "history": list(self._history[-6:]),
                 "context_pins": self.context_mgr.get_pins() if getattr(self, "context_mgr", None) is not None else {},
                 "ledger_count": len(self.context_mgr.ledger.recent(32)) if getattr(self, "context_mgr", None) is not None else 0,
+                "os_tier": self._os_tier,
+                "model_route": self.get_model_route(),
+                "usage_summary": self._usage_tracker.summary(),
             }
+
+    def get_usage_summary(self) -> Dict[str, Any]:
+        """Return thread-safe per-model / per-OS-tier token and local-vs-cloud usage telemetry."""
+        return self._usage_tracker.summary()
+
+    def get_model_route(self) -> Dict[str, Any]:
+        """Return the latest or current active `aither.model_route.v1` routing descriptor."""
+        with self._lock:
+            last_route = dict(self._last_model_route) if isinstance(self._last_model_route, dict) else None
+            v_url = str(self._vision_url or "")
+            v_mod = str(self._vision_model or "")
+            pref = str(self._preferred_model_route or "auto")
+            os_tier = model_router.read_os_tier()
+            self._os_tier = os_tier
+        if last_route is not None:
+            last_u = str(last_route.get("selected_endpoint") or "")
+            last_m = str(last_route.get("selected_model") or "")
+            if not last_u or not last_m or last_m.endswith("+ocr") or not self._is_lane_cooled_down(last_u, last_m):
+                return last_route
+            eff_tc = str(last_route.get("task_class") or "vision_grounding")
+            cands = self._resolve_vision_candidates(task_class=eff_tc, os_tier=os_tier)
+            sel_u, sel_m = cands[0] if cands else (v_url, v_mod)
+            return model_router.build_model_route(
+                task_class=eff_tc,
+                os_tier=os_tier,
+                selected_model=sel_m,
+                selected_endpoint=sel_u,
+                fallback_chain=cands[1:4],
+                reason=f"cooldown_failover:{last_m}->{sel_m}",
+                fallback_used=True,
+                preference=str(last_route.get("preference") or pref),
+            )
+        cands = self._resolve_vision_candidates(task_class="vision_grounding", os_tier=os_tier)
+        sel_u, sel_m = cands[0] if cands else (v_url, v_mod)
+        return model_router.build_model_route(
+            task_class="vision_grounding",
+            os_tier=os_tier,
+            selected_model=sel_m,
+            selected_endpoint=sel_u,
+            fallback_chain=cands[1:4],
+            reason=f"preference={pref}" if pref != "auto" else "active_default",
+            fallback_used=False,
+            preference=pref,
+        )
+
+    def set_model_route_preference(self, target: str) -> Dict[str, Any]:
+        """Switch or pin active model route (`auto|fast|balanced|reasoning|vision|<model_id>`) and read back."""
+        clean = str(target or "auto").strip() or "auto"
+        os_tier = model_router.read_os_tier()
+        with self._lock:
+            self._preferred_model_route = clean
+            self._os_tier = os_tier
+            self.cfg["model_route_preference"] = clean
+        tc = (
+            "quick_control"
+            if clean.lower() in ("fast", "quick", "local")
+            else "deep_reasoning"
+            if clean.lower() in ("reasoning", "deep", "heavy", "fusion")
+            else "ui_synthesis"
+            if clean.lower() == "balanced"
+            else "vision_grounding"
+        )
+        cands = self._resolve_vision_candidates(task_class=tc, os_tier=os_tier)
+        sel_u, sel_m = cands[0] if cands else (self._vision_url, self._vision_model)
+        route = model_router.build_model_route(
+            task_class=tc,
+            os_tier=os_tier,
+            selected_model=sel_m,
+            selected_endpoint=sel_u,
+            fallback_chain=cands[1:4],
+            reason=f"explicit_preference:{clean}",
+            fallback_used=False,
+            preference=clean,
+        )
+        with self._lock:
+            self._last_model_route = route
+            if sel_u and sel_m:
+                self._vision_url, self._vision_model = sel_u, sel_m
+            self._status_text = f"Model route: {sel_m or clean}"
+        self._emit_state()
+        return dict(route)
 
     def _trigger_speculative_capture(self) -> None:
         """Warm up the screen stream asynchronously so a fresh frame + AT-SPI snapshot is ready before speech ends."""
@@ -2358,6 +2516,15 @@ class AwdiveEngine:
             self._partial_steer_pending = False
             self._session_turns.clear()
             self._session_sys_prompt = ""
+            cm = self._get_context_mgr()
+            if cm is not None:
+                try:
+                    if hasattr(cm, "start_session"):
+                        cm.start_session(active_verb=self._mode, clear_external=True, run_id=run_id)
+                    elif hasattr(cm, "compactor"):
+                        cm.compactor.reset()
+                except Exception:
+                    pass
             self._unchanged_skips = 0
             self._action_index = 0
             self._last_action_timing = None
@@ -2499,7 +2666,14 @@ class AwdiveEngine:
             "- When the task is complete (or in Guide mode once annotations are drawn), finish with {\"type\": \"done\", \"summary\": \"...\"}."
         )
 
-    def _resolve_vision_candidates(self, *, include_cooled: bool = False) -> List[Tuple[str, str]]:
+    def _resolve_vision_candidates(
+        self,
+        *,
+        include_cooled: bool = False,
+        task_class: Optional[str] = None,
+        os_tier: Optional[str] = None,
+        awzeal_cap: Optional[Dict[str, Any]] = None,
+    ) -> List[Tuple[str, str]]:
         candidates: List[Tuple[str, str]] = []
         if self._vision_url and not str(self._vision_model or "").endswith("+ocr"):
             candidates.append((_normalize_completions_url(self._vision_url), self._vision_model))
@@ -2531,7 +2705,7 @@ class AwdiveEngine:
                 if pair not in candidates:
                     candidates.append(pair)
         # Optional integration with canonical awnix_model_router (skipped under isolated tests unless opted in)
-        if not os.environ.get("PYTEST_CURRENT_TEST") or os.environ.get("AWDIVE_USE_MODEL_ROUTER"):
+        if (not _is_test_runner_active() and not getattr(self, "_test_runner_active", False)) or os.environ.get("AWDIVE_USE_MODEL_ROUTER"):
             router = _load_model_router()
             if router is not None:
                 try:
@@ -2558,6 +2732,47 @@ class AwdiveEngine:
                 (u, m) for (u, m) in candidates
                 if not router.is_blocked_provider(u) and not router.is_blocked_provider(m)
             ]
+
+        pref = str(getattr(self, "_preferred_model_route", "auto") or "auto").strip()
+        if (
+            task_class is not None
+            or os_tier is not None
+            or awzeal_cap is not None
+            or (pref and pref.lower() != "auto")
+        ):
+            eff_tier = os_tier or getattr(self, "_os_tier", "aitheros")
+            eff_tc = task_class or "vision_grounding"
+            cap = awzeal_cap if isinstance(awzeal_cap, dict) else {}
+            awzeal_busy = bool(cap.get("draining") or cap.get("leased"))
+
+            # When quick_control/voice_turn/homeos or explicit preference is active, inject/order policy candidates
+            if eff_tc in ("quick_control", "voice_turn") or model_router.normalize_os_tier(eff_tier) == "homeos":
+                if not any("127.0.0.1:10000" in u for u, _ in candidates):
+                    candidates.append(("http://127.0.0.1:10000/v1/chat/completions", "aithercore-14b-omni"))
+            if pref and pref.lower() not in ("auto", "default", "fast", "quick", "local", "balanced", "reasoning", "deep", "heavy", "fusion", "vision"):
+                base_u = _normalize_completions_url(self._vision_url or "http://127.0.0.1:10000/v1/chat/completions")
+                if base_u and (base_u, pref) not in candidates:
+                    candidates.insert(0, (base_u, pref))
+
+            candidates = model_router.order_candidates_by_policy(
+                candidates,
+                task_class=eff_tc,
+                os_tier=eff_tier,
+                preference=pref,
+                awzeal_cap=cap,
+            )
+            ranked = self._rank_candidates(
+                candidates,
+                has_explicit_override=bool(cfg_url or (pref and pref.lower() != "auto")),
+                include_cooled=include_cooled,
+                respect_policy=True,
+            )
+            if awzeal_busy:
+                healthy_other = [pair for pair in ranked if "127.0.0.1:10000" not in pair[0] and "localhost:10000" not in pair[0]]
+                busy_local = [pair for pair in ranked if pair not in healthy_other]
+                return healthy_other + busy_local
+            return ranked
+
         return self._rank_candidates(
             candidates,
             has_explicit_override=bool(cfg_url),
@@ -2767,6 +2982,17 @@ class AwdiveEngine:
                         data = json.loads(resp.read().decode("utf-8", errors="replace"))
                     lat_ms = round((time.monotonic() - t0) * 1000.0, 1)
                     content, comp_tok = _extract_completion_text(data)
+                    usage_d = _extract_usage_dict(data)
+                    self._usage_tracker.record(
+                        g_model,
+                        g_url,
+                        getattr(self, "_os_tier", "aitheros"),
+                        prompt_tokens=usage_d["prompt_tokens"],
+                        completion_tokens=usage_d["completion_tokens"],
+                        total_tokens=usage_d["total_tokens"],
+                        ok=bool(content.strip() and comp_tok != 0),
+                        latency_ms=lat_ms,
+                    )
                     if not content.strip() or comp_tok == 0:
                         if use_multi and attempt_idx == 0:
                             self._single_image_urls.add(g_url)
@@ -2865,6 +3091,7 @@ class AwdiveEngine:
             }
             data = json.loads(raw)
             content, comp_tok = _extract_completion_text(data)
+            marks["_usage"] = _extract_usage_dict(data)  # type: ignore[assignment]
             return (self._parse_plan_content(content, frame=frame), content, comp_tok, marks)
 
         if not is_sse:
@@ -2882,6 +3109,7 @@ class AwdiveEngine:
                 }
                 data = json.loads(raw)
                 content, comp_tok = _extract_completion_text(data)
+                marks["_usage"] = _extract_usage_dict(data)  # type: ignore[assignment]
                 return (self._parse_plan_content(content, frame=frame), content, comp_tok, marks)
             line_iter: Iterator[Any] = iter(raw.splitlines(keepends=True))
         else:
@@ -2896,6 +3124,7 @@ class AwdiveEngine:
         action_idx = 0
         halted_by_cb = False
         comp_tok: Optional[int] = None
+        last_usage: Dict[str, int] = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
 
         for raw_line in line_iter:
             if is_stale():
@@ -2914,11 +3143,13 @@ class AwdiveEngine:
             if not isinstance(ev, dict):
                 continue
             usage = ev.get("usage")
-            if isinstance(usage, dict) and "completion_tokens" in usage:
-                try:
-                    comp_tok = int(usage["completion_tokens"])
-                except Exception:
-                    pass
+            if isinstance(usage, dict):
+                last_usage = _extract_usage_dict(ev)
+                if "completion_tokens" in usage:
+                    try:
+                        comp_tok = int(usage["completion_tokens"])
+                    except Exception:
+                        pass
             choices = ev.get("choices")
             if not isinstance(choices, list) or not choices:
                 continue
@@ -3008,6 +3239,7 @@ class AwdiveEngine:
             "headers_t": headers_t,
             "line_start_t": first_token_t if first_token_t is not None else done_t,
             "line_done_t": done_t,
+            "_usage": last_usage,
         }
         if streamed_actions:
             thought = " ".join(parser.prose[:2])[:140]
@@ -3198,14 +3430,32 @@ class AwdiveEngine:
                     {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{crop_b64}"}},
                 ]
 
-        candidates = self._resolve_vision_candidates(include_cooled=False)
+        os_tier = model_router.read_os_tier()
+        task_class, lat_budget_ms = model_router.classify_task_complexity(
+            user_goal,
+            mode=self._mode,
+            has_frame=bool(getattr(frame, "jpeg_bytes", b"") or getattr(frame, "b64_jpeg", "")),
+        )
+        awzeal_cap: Optional[Dict[str, Any]] = None
+        if "127.0.0.1:10000" in str(self._vision_url or "") or "localhost:10000" in str(self._vision_url or ""):
+            awzeal_cap = model_router.probe_awzeal_capacity("http://127.0.0.1:10000")
+        with self._lock:
+            self._os_tier = os_tier
+        candidates = self._resolve_vision_candidates(
+            include_cooled=False,
+            task_class=task_class,
+            os_tier=os_tier,
+            awzeal_cap=awzeal_cap,
+        )
+        pref_mode = str(getattr(self, "_preferred_model_route", "auto") or "auto")
+        primary_candidate = candidates[0] if candidates else (self._vision_url, self._vision_model)
 
         errs: List[str] = []
         parsed: Optional[Dict[str, Any]] = None
         raw_fallback_text = ""
 
         if time.monotonic() >= self._vlm_cooldown_until and candidates:
-            for url, model in candidates:
+            for cand_idx, (url, model) in enumerate(candidates):
                 if _is_stale():
                     return {"thought": "", "actions": []}
                 use_multi = multi_user_content is not None and url not in self._single_image_urls
@@ -3247,6 +3497,9 @@ class AwdiveEngine:
                                     is_stale=_is_stale,
                                     on_action=on_action,
                                 )
+                                usage_d = dict(marks.pop("_usage", None) or {})
+                                if not usage_d and comp_tok is not None:
+                                    usage_d = {"prompt_tokens": 0, "completion_tokens": int(comp_tok), "total_tokens": int(comp_tok)}
                             else:
                                 headers_t = clock.now()
                                 data = json.loads(resp.read().decode("utf-8", errors="replace"))
@@ -3259,10 +3512,21 @@ class AwdiveEngine:
                                     "line_done_t": done_t,
                                 }
                                 content, comp_tok = _extract_completion_text(data)
+                                usage_d = _extract_usage_dict(data)
                                 obj = self._parse_plan_content(content, frame=frame) if content.strip() else None
                         if _is_stale():
                             return {"thought": "", "actions": []}
                         lat_ms = round((time.monotonic() - t0) * 1000.0, 1)
+                        self._usage_tracker.record(
+                            model,
+                            url,
+                            os_tier,
+                            prompt_tokens=int(usage_d.get("prompt_tokens") or 0),
+                            completion_tokens=int(usage_d.get("completion_tokens") or 0),
+                            total_tokens=int(usage_d.get("total_tokens") or 0),
+                            ok=bool(content.strip() and comp_tok != 0 and obj is not None),
+                            latency_ms=lat_ms,
+                        )
                         if not content.strip() or comp_tok == 0:
                             if use_multi and attempt_idx == 0:
                                 self._single_image_urls.add(url)
@@ -3281,17 +3545,31 @@ class AwdiveEngine:
                                 run_id=run_id,
                                 stop_ev=stop_ev,
                             )
+                            used_fb = bool(cand_idx > 0 or (url, model) != primary_candidate)
+                            route_doc = model_router.build_model_route(
+                                task_class=task_class,
+                                os_tier=os_tier,
+                                selected_model=model,
+                                selected_endpoint=url,
+                                fallback_chain=candidates,
+                                reason=f"{task_class}:{os_tier}" + (":failover" if used_fb else ""),
+                                fallback_used=used_fb,
+                                latency_budget_ms=lat_budget_ms,
+                                preference=pref_mode,
+                            )
                             with self._lock:
                                 if not _is_stale():
                                     self._vision_url, self._vision_model = url, model
                                     self._last_latency_ms = lat_ms
                                     self._vlm_cooldown_until = 0.0
+                                    self._last_model_route = route_doc
                             break
                         if not raw_fallback_text:
                             raw_fallback_text = content.strip()
                         errs.append(f"{model}: non-JSON response")
                         break
                     except urllib.error.HTTPError as exc:
+                        self._usage_tracker.record(model, url, os_tier, ok=False, latency_ms=round((time.monotonic() - t0) * 1000.0, 1))
                         if use_multi and attempt_idx == 0 and exc.code < 500:
                             self._single_image_urls.add(url)
                             continue
@@ -3300,6 +3578,7 @@ class AwdiveEngine:
                         errs.append(f"{model}: {exc}")
                         break
                     except Exception as exc:
+                        self._usage_tracker.record(model, url, os_tier, ok=False, latency_ms=round((time.monotonic() - t0) * 1000.0, 1))
                         self._demote_lane(url, model, cooldown_s=LANE_COOLDOWN_S)
                         errs.append(f"{model}: {exc}")
                         break
@@ -3385,6 +3664,17 @@ class AwdiveEngine:
                         return {"thought": "", "actions": []}
                     lat_ms = round((time.monotonic() - t0) * 1000.0, 1)
                     content, comp_tok = _extract_completion_text(data)
+                    usage_d = _extract_usage_dict(data)
+                    self._usage_tracker.record(
+                        f"{model}+ocr",
+                        url,
+                        os_tier,
+                        prompt_tokens=usage_d["prompt_tokens"],
+                        completion_tokens=usage_d["completion_tokens"],
+                        total_tokens=usage_d["total_tokens"],
+                        ok=bool(content.strip() and comp_tok != 0),
+                        latency_ms=lat_ms,
+                    )
                     if not content.strip() or comp_tok == 0:
                         errs.append(f"{model}+ocr: empty completion (tokens={comp_tok})")
                         continue
@@ -3405,10 +3695,22 @@ class AwdiveEngine:
                             run_id=run_id,
                             stop_ev=stop_ev,
                         )
+                        fb_route = model_router.build_model_route(
+                            task_class=task_class,
+                            os_tier=os_tier,
+                            selected_model=f"{model}+ocr",
+                            selected_endpoint=url,
+                            fallback_chain=candidates,
+                            reason="structured_ocr_fallback",
+                            fallback_used=True,
+                            latency_budget_ms=lat_budget_ms,
+                            preference=pref_mode,
+                        )
                         with self._lock:
                             if not _is_stale():
                                 self._vision_url, self._vision_model = url, f"{model}+ocr"
                                 self._last_latency_ms = lat_ms
+                                self._last_model_route = fb_route
                         break
                     if not raw_fallback_text:
                         raw_fallback_text = content.strip()
@@ -3717,6 +4019,12 @@ class AwdiveEngine:
         """
         confirmations_enabled = bool(self.cfg.get("require_confirm_high_risk", True))
         target_el = self._resolve_target_element(act, frame)
+        resolved_tier = str(
+            act.get("os_tier")
+            or act.get("tier")
+            or getattr(self, "_os_tier", None)
+            or model_router.read_os_tier()
+        ).strip().lower()
         sg = _get_safety_gate()
         eval_fn = getattr(sg, "evaluate_action", None) if sg is not None else None
         if callable(eval_fn):
@@ -3725,9 +4033,17 @@ class AwdiveEngine:
                     act,
                     target_element=target_el,
                     confirmations_enabled=confirmations_enabled,
+                    os_tier=resolved_tier,
                 )
             except TypeError:
-                verdict = eval_fn(act, target_element=target_el)
+                try:
+                    verdict = eval_fn(
+                        act,
+                        target_element=target_el,
+                        confirmations_enabled=confirmations_enabled,
+                    )
+                except TypeError:
+                    verdict = eval_fn(act, target_element=target_el)
             if isinstance(verdict, dict):
                 decision = str(verdict.get("decision") or verdict.get("action") or "allow").strip().lower()
                 reason = str(verdict.get("reason") or "")
@@ -4053,6 +4369,25 @@ class AwdiveEngine:
                 self.on_annotations([])
             return _finish("clear_annotations", False)
 
+        if kind == "os_control":
+            # Safety gate already passed above (with confirmations resolved if any)
+            res = os_control.execute_os_control(
+                act,
+                engine=self,
+                os_tier=getattr(self, "_os_tier", None),
+                confirmations_enabled=False,
+            )
+            spoken = str(res.get("spoken_reply") or res.get("control_id") or "OS control")
+            if res.get("ok"):
+                with self._lock:
+                    self._status_text = spoken[:90]
+                    self._last_os_spoken = spoken
+                return _finish(f"os_control({res.get('control_id')}: {spoken[:48]})", False, status="ok", extra={"os_control": res})
+            err_s = str(res.get("error") or res.get("reason") or "failed")
+            with self._lock:
+                self._last_os_spoken = spoken if spoken and spoken != "OS control" else err_s
+            return _finish(f"os_control({res.get('control_id')} failed: {err_s[:48]})", False, status="error", extra={"os_control": res})
+
         if kind in ("el_press", "el_type", "el_focus"):
             raw_el = act.get("el") if act.get("el") is not None else (act.get("el_id") or act.get("id") or 0)
             try:
@@ -4278,8 +4613,7 @@ class AwdiveEngine:
 
         Returns True if the command was matched and handled (0 LLM calls, 0 screenshot tax).
         """
-        if self._mode == "guide":
-            return False
+        # Check instant grammar before rejecting guide mode: deterministic OS control works even in guide mode!
         ig = _get_instant_grammar()
         match_fn = getattr(ig, "match_instant_command", None) if ig is not None else None
         match = None
@@ -4305,6 +4639,10 @@ class AwdiveEngine:
                 match = match_fn(goal_snapshot, active_app=active_app)
             except Exception:
                 match = None
+        if self._mode == "guide":
+            acts_check = getattr(match, "actions", None) or []
+            if not any(isinstance(a, dict) and str(a.get("type") or "").lower() == "os_control" for a in acts_check):
+                return False
         if match is None:
             return self._try_awxr_spatial_fast_path(goal_snapshot, run_id=run_id, stop_ev=stop_ev)
 
@@ -4333,6 +4671,7 @@ class AwdiveEngine:
             if stop_ev.is_set() or run_id != self._run_id:
                 return True
             self._phase = "acting"
+            self._last_os_spoken = ""
             self._status_text = f"Instant · {summary_txt[:72]}"
         self._emit_state()
 
@@ -4375,13 +4714,19 @@ class AwdiveEngine:
             self._last_scroll = (time.monotonic(), scroll_dy)
 
         if not stopped_early and self._is_run_current(run_id, stop_ev):
+            has_os_ctl = any(
+                isinstance(a, dict) and str(a.get("type") or "").lower() == "os_control"
+                for a in actions_list
+            )
+            os_spoken = str(getattr(self, "_last_os_spoken", "") or "")
+            final_txt = os_spoken if (has_os_ctl and os_spoken) else summary_txt
             with self._lock:
                 if not stop_ev.is_set() and run_id == self._run_id:
                     self._step += 1
                     self._phase = "done"
-                    self._status_text = summary_txt[:90]
+                    self._status_text = final_txt[:90]
             if self.on_speak and self.cfg.get("voice_feedback", True):
-                self.on_speak(summary_txt)
+                self.on_speak(final_txt)
             self._emit_state()
         return True
 
@@ -4397,6 +4742,12 @@ class AwdiveEngine:
             stop_ev = self._stop_ev
         max_steps = max(1, min(40, int(self.cfg.get("max_steps") or 18)))
         consecutive_unchanged_skips = 0
+        tid = threading.get_ident()
+        added_tid = False
+        if getattr(self, "_test_runner_active", False):
+            with _TEST_WORKER_TIDS_LOCK:
+                _TEST_WORKER_TIDS.add(tid)
+                added_tid = True
         try:
             if self._mode != "background":
                 self.input.connect()
@@ -4652,6 +5003,9 @@ class AwdiveEngine:
                         self._status_text = f"Error: {str(exc)[:75]}"
                 self._emit_state()
         finally:
+            if added_tid:
+                with _TEST_WORKER_TIDS_LOCK:
+                    _TEST_WORKER_TIDS.discard(tid)
             with self._lock:
                 is_current = (run_id == self._run_id)
             if is_current:

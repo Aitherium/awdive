@@ -35,6 +35,7 @@ import re
 import shutil
 import socket
 import ssl
+import sys
 import threading
 import time
 import urllib.error
@@ -50,6 +51,54 @@ DEFAULT_AGENT_URL = "http://127.0.0.1:10001"
 DEFAULT_AWDESK_URL = "http://127.0.0.1:47931"
 DEFAULT_HARNESS_URL = "http://127.0.0.1:8362"
 DEFAULT_FUSION_URL = "http://127.0.0.1:8150"
+DEFAULT_MICROSEC_URL = "http://127.0.0.1:8240"
+DEFAULT_SWARM10K_URL = "https://swarm10k.agentvs.ai"
+DEFAULT_SWARM100K_URL = "https://swarm100k.agentvs.ai"
+DEFAULT_AWXR_URL = "http://127.0.0.1:9455"
+
+_MICROSEC_BLOCK_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
+    ("remote_pipe_shell", re.compile(r"\b(?:curl|wget)\b[^\r\n]*\|\s*(?:env\s+|sudo\s+|xargs\s+)?(?:/[^\s]*/)?(?:ba|z|da|k|a)?sh\b", re.I)),
+    ("encoded_pipe_shell", re.compile(r"\b(?:base64|xxd|openssl)\b[^\r\n]*\|\s*(?:env\s+|sudo\s+)?(?:/[^\s]*/)?(?:ba|z|da|k|a)?sh\b", re.I)),
+    ("destructive_rm_rf", re.compile(r"\brm\s+-[^\s]*r[^\s]*f|\brm\s+-[^\s]*f[^\s]*r", re.I)),
+    ("privileged_sudo", re.compile(r"(?:^|[;&|(\s])sudo\b", re.I)),
+    ("raw_disk_format", re.compile(r"\bmkfs(?:\.[a-z0-9]+)?\b|\bdd\s+(?:[^\r\n]*\s+)?(?:if|of)=\S+", re.I)),
+    ("data_exfiltration", re.compile(
+        r"\bcurl\b[^\r\n]*(?:(?:-d|--data(?:-binary|-raw|-urlencode)?|-F|--form)\s*@|\s(?:-T|--upload-file)\b)"
+        r"|\bwget\b[^\r\n]*--post-file\b"
+        r"|\b(?:scp|rsync|nc|ncat|socat)\b[^\r\n]*(?:/etc/(?:passwd|shadow)|~/\.ssh/|\.ssh/id_|/\.aws/|\.env\b)",
+        re.I,
+    )),
+    ("reverse_shell", re.compile(
+        r"\b(?:nc|ncat|netcat)\b[^\r\n]*\s-(?:e|c)\s+\S+"
+        r"|/dev/(?:tcp|udp)/\S+/\d+"
+        r"|\bsocat\b[^\r\n]*EXEC:"
+        r"|\bpython[23]?\b[^\r\n]*-c\b[^\r\n]*(?:\bimport\s+[^;\r\n]*\b(?:socket|pty)\b|\bfrom\s+(?:socket|pty)\s+import\b)"
+        r"|\b(?:perl|ruby|php)\b[^\r\n]*-[er]\b[^\r\n]*\bsocket\b",
+        re.I,
+    )),
+    ("fork_bomb", re.compile(r":\(\)\s*\{")),
+)
+
+
+def _is_test_runner_active() -> bool:
+    if os.environ.get("PYTEST_CURRENT_TEST") or os.environ.get("AWDIVE_TEST_OFFLINE") or os.environ.get("AITHER_TEST_OFFLINE"):
+        return True
+    if "unittest" in sys.modules:
+        try:
+            import unittest
+            frame = sys._getframe(1)
+            depth = 0
+            while frame is not None and depth < 32:
+                if isinstance(frame.f_locals.get("self"), unittest.TestCase):
+                    return True
+                mod_name = str(frame.f_globals.get("__name__") or "")
+                if mod_name.startswith("tests.") or mod_name.startswith("test_"):
+                    return True
+                frame = frame.f_back
+                depth += 1
+        except Exception:
+            pass
+    return False
 
 # Canonical mapping from awdive functional domains / pillars to Six Pillars + Active Neurons
 # in awnix-mission-control's CognitiveSpine (`SYSTEM_NEURONS` + `SPIRIT_NEURONS`).
@@ -259,6 +308,10 @@ class OmniVisionNeuronBridge:
         awdesk_url: Optional[str] = None,
         harness_url: Optional[str] = None,
         fusion_url: Optional[str] = None,
+        microsec_url: Optional[str] = None,
+        swarm10k_url: Optional[str] = None,
+        swarm100k_url: Optional[str] = None,
+        awxr_url: Optional[str] = None,
         observations_path: Optional[Path] = None,
         state_path: Optional[Path] = None,
         daemon_token_path: Optional[Path] = None,
@@ -294,6 +347,23 @@ class OmniVisionNeuronBridge:
         self.fusion_url = _normalize_url(
             env_fusion if fusion_url is None else fusion_url,
             DEFAULT_FUSION_URL,
+        )
+        self.microsec_url = _normalize_url(
+            os.environ.get("AWDIVE_MICROSEC_URL") if microsec_url is None else microsec_url,
+            DEFAULT_MICROSEC_URL,
+        )
+        self.swarm10k_url = _normalize_url(
+            os.environ.get("AWDIVE_SWARM10K_URL") if swarm10k_url is None else swarm10k_url,
+            DEFAULT_SWARM10K_URL,
+        )
+        self.swarm100k_url = _normalize_url(
+            os.environ.get("AWDIVE_SWARM100K_URL") if swarm100k_url is None else swarm100k_url,
+            DEFAULT_SWARM100K_URL,
+        )
+        self._explicit_awxr_url = awxr_url is not None
+        self.awxr_url = _normalize_url(
+            os.environ.get("AWXR_URL") if awxr_url is None else awxr_url,
+            DEFAULT_AWXR_URL,
         )
         self.observations_path = (
             Path(observations_path).expanduser() if observations_path is not None else _default_observations_path()
@@ -791,7 +861,70 @@ class OmniVisionNeuronBridge:
     ) -> bool:
         return self._submit_async(self.emit_neuron_pulse, pillar, neuron, intensity, detail)
 
-    # ------------------------------------------------------------------ Neuron Swarm Dispatch
+    # ------------------------------------------------------------------ Neuron Swarm Dispatch & MicroSec Triage
+
+    def triage_microsec(
+        self,
+        payload: str,
+        *,
+        use_edge: bool = False,
+        timeout_s: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Run awzeal-microsec security/policy triage (`:8150/v1/fusion/microsec/triage`, optional edge Swarm10K, deterministic fallback)."""
+        clean_payload = str(payload or "").strip()
+        if not clean_payload:
+            return {"ok": False, "verdict": "BLOCK", "findings": ["empty_payload"], "backend": "local_microsec"}
+        t0 = time.monotonic()
+        tout = min(self.http_timeout_s, 1.5) if timeout_s is None else max(0.2, float(timeout_s))
+
+        if self.fusion_url:
+            ok, code, body, _err = self._http_json(
+                "POST",
+                f"{self.fusion_url}/v1/fusion/microsec/triage",
+                {"payload": clean_payload, "command": clean_payload},
+                timeout_s=tout,
+            )
+            if ok and isinstance(body, dict) and str(body.get("verdict") or "").upper() in ("ALLOW", "BLOCK"):
+                return {
+                    "ok": True,
+                    "verdict": str(body["verdict"]).upper(),
+                    "findings": list(body.get("findings") or []),
+                    "backend": "fusion_microsec",
+                    "endpoint": f"{self.fusion_url}/v1/fusion/microsec/triage",
+                    "latency_ms": int((time.monotonic() - t0) * 1000),
+                }
+
+        if use_edge and self.swarm10k_url:
+            ok_e, _code_e, body_e, _err_e = self._http_json(
+                "POST",
+                f"{self.swarm10k_url}/api/triage",
+                {"items": [{"agent_id": "awdive-0", "prev_mem": "", "payload": clean_payload}]},
+                timeout_s=tout,
+            )
+            if ok_e and isinstance(body_e, dict):
+                results = body_e.get("results") if isinstance(body_e.get("results"), list) else []
+                first = results[0] if results and isinstance(results[0], dict) else {}
+                verdict = str(first.get("verdict") or body_e.get("verdict") or "ALLOW").upper()
+                if verdict not in ("ALLOW", "BLOCK"):
+                    verdict = "ALLOW"
+                return {
+                    "ok": True,
+                    "verdict": verdict,
+                    "findings": list(first.get("findings") or body_e.get("findings") or []),
+                    "backend": "swarm10k_edge",
+                    "endpoint": f"{self.swarm10k_url}/api/triage",
+                    "latency_ms": int((time.monotonic() - t0) * 1000),
+                }
+
+        findings = [name for name, rx in _MICROSEC_BLOCK_PATTERNS if rx.search(clean_payload)]
+        verdict = "BLOCK" if findings else "ALLOW"
+        return {
+            "ok": True,
+            "verdict": verdict,
+            "findings": findings,
+            "backend": "local_microsec_fallback",
+            "latency_ms": int((time.monotonic() - t0) * 1000),
+        }
 
     def dispatch_neuron_swarm(
         self,
@@ -803,13 +936,29 @@ class OmniVisionNeuronBridge:
         mode: Optional[str] = None,
         session_id: Optional[str] = None,
         timeout_s: Optional[float] = None,
+        triage: bool = False,
     ) -> Dict[str, Any]:
-        """Dispatch a complex goal to Mission Control A2A Neuron Swarm (:9446/a2a) or awsh-agent (:10001/chat)."""
+        """Dispatch a complex goal to Mission Control A2A, awsh-agent, adk-harness, Copilot Fusion, or Swarm10K/100K/MicroSec."""
         clean_goal = str(goal or "").strip()
         if not clean_goal:
             return {"ok": False, "error": "goal required"}
 
         t0 = time.monotonic()
+        if triage:
+            tr = self.triage_microsec(clean_goal)
+            if str(tr.get("verdict") or "").upper() == "BLOCK":
+                self.emit_neuron_pulse_async("safety", "decision_gate", 1.0, f"MicroSec blocked swarm goal: {clean_goal[:80]}")
+                return {
+                    "ok": False,
+                    "blocked": True,
+                    "verdict": "BLOCK",
+                    "triage": tr,
+                    "error": f"Blocked by microsec triage: {tr.get('findings')}",
+                    "goal": clean_goal,
+                    "route": str(route or "auto"),
+                    "latency_ms": int((time.monotonic() - t0) * 1000),
+                }
+
         timeout = self.swarm_timeout_s if timeout_s is None else max(1.0, float(timeout_s))
         ctx_dict = dict(context) if isinstance(context, Mapping) else {}
         prompt = clean_goal
@@ -836,6 +985,21 @@ class OmniVisionNeuronBridge:
             )
 
         clean_route = str(route or "auto").strip().lower()
+        if clean_route in ("microsec", "awzeal-microsec"):
+            tr_res = self.triage_microsec(clean_goal, use_edge=False, timeout_s=min(timeout, 3.0))
+            with self._stats_lock:
+                self._swarm_dispatches += 1
+            return {
+                "ok": bool(tr_res.get("ok")),
+                "backend": "awzeal_microsec",
+                "goal": clean_goal,
+                "verdict": tr_res.get("verdict"),
+                "findings": tr_res.get("findings", []),
+                "response": f"MicroSec verdict: {tr_res.get('verdict')} ({tr_res.get('backend')})",
+                "triage": tr_res,
+                "latency_ms": int((time.monotonic() - t0) * 1000),
+            }
+
         order: List[str]
         if clean_route in ("a2a", "mission_control", "mc"):
             order = ["mission_control_a2a"]
@@ -845,6 +1009,10 @@ class OmniVisionNeuronBridge:
             order = ["adk_harness", "awsh_agent"]
         elif clean_route in ("fusion", "copilot", "copilot-fusion"):
             order = ["copilot_fusion", "adk_harness", "awsh_agent"]
+        elif clean_route in ("swarm10k", "10k"):
+            order = ["swarm10k", "copilot_fusion"]
+        elif clean_route in ("swarm100k", "100k"):
+            order = ["swarm100k", "swarm10k", "copilot_fusion"]
         else:
             order = ["mission_control_a2a", "awsh_agent"]
 
@@ -1079,6 +1247,58 @@ class OmniVisionNeuronBridge:
                     err = "empty fusion response"
                 attempts.append({"backend": "copilot_fusion", "status": code, "error": err or "failed"})
 
+            elif target == "swarm10k" and self.swarm10k_url:
+                s10k_payload = {
+                    "items": [{"agent_id": str(session_id or "awdive-0"), "prev_mem": "", "payload": prompt}]
+                }
+                ok, code, body, err = self._http_json(
+                    "POST",
+                    f"{self.swarm10k_url}/api/triage",
+                    s10k_payload,
+                    timeout_s=min(timeout, 8.0),
+                )
+                if ok and isinstance(body, dict):
+                    latency_ms = int((time.monotonic() - t0) * 1000)
+                    with self._stats_lock:
+                        self._swarm_dispatches += 1
+                    return {
+                        "ok": True,
+                        "backend": "swarm10k",
+                        "endpoint": f"{self.swarm10k_url}/api/triage",
+                        "goal": clean_goal,
+                        "response": json.dumps(body, ensure_ascii=False)[:400],
+                        "swarm": body,
+                        "latency_ms": latency_ms,
+                    }
+                attempts.append({"backend": "swarm10k", "status": code, "error": err or "failed"})
+
+            elif target == "swarm100k" and self.swarm100k_url:
+                s100k_payload = {
+                    "goal": clean_goal,
+                    "prompt": prompt,
+                    "items": [{"agent_id": str(session_id or "awdive-0"), "prev_mem": "", "payload": prompt}],
+                }
+                ok, code, body, err = self._http_json(
+                    "POST",
+                    f"{self.swarm100k_url}/api/swarm100k/triage",
+                    s100k_payload,
+                    timeout_s=min(timeout, 10.0),
+                )
+                if ok and isinstance(body, dict):
+                    latency_ms = int((time.monotonic() - t0) * 1000)
+                    with self._stats_lock:
+                        self._swarm_dispatches += 1
+                    return {
+                        "ok": True,
+                        "backend": "swarm100k",
+                        "endpoint": f"{self.swarm100k_url}/api/swarm100k/triage",
+                        "goal": clean_goal,
+                        "response": json.dumps(body, ensure_ascii=False)[:400],
+                        "swarm": body,
+                        "latency_ms": latency_ms,
+                    }
+                attempts.append({"backend": "swarm100k", "status": code, "error": err or "failed"})
+
         return {
             "ok": False,
             "error": "neuron swarm backends offline or unavailable",
@@ -1253,6 +1473,93 @@ class OmniVisionNeuronBridge:
             "activity": last_st.get("activity"),
         }
 
+    def _probe_awxr(self) -> Dict[str, Any]:
+        if not self.awxr_url:
+            return {"online": False, "url": "", "error": "disabled"}
+        if not self._explicit_awxr_url and not os.environ.get("AWDIVE_TEST_LIVE_AWXR") and _is_test_runner_active():
+            return {"online": False, "url": self.awxr_url, "skipped_in_test": True}
+        ok, code, body, err = self._http_json("GET", f"{self.awxr_url}/api/xr/context", timeout_s=0.35)
+        if not ok or not isinstance(body, dict):
+            return {"online": False, "url": self.awxr_url, "status": code, "error": err}
+        return {
+            "online": True,
+            "url": self.awxr_url,
+            "service": "awxr",
+            "context": body,
+        }
+
+    def probe_swarm_planes(self, *, include_edge: bool = False) -> Dict[str, Any]:
+        """Probe adk_harness (:8362), fusion (:8150), microsec (:8240), and optional edge Swarm10K/100K planes."""
+        planes: Dict[str, Dict[str, Any]] = {}
+        short_t = min(self.http_timeout_s, 0.35)
+
+        if self.harness_url:
+            h_ok, h_code, h_body, h_err = self._http_json("GET", f"{self.harness_url}/health", timeout_s=short_t)
+            plane: Dict[str, Any] = {"online": bool(h_ok), "url": self.harness_url, "status": h_code}
+            if h_ok and isinstance(h_body, dict):
+                s_ok, _, s_body, _ = self._http_json("GET", f"{self.harness_url}/swarms", timeout_s=short_t)
+                c_ok, _, c_body, _ = self._http_json("GET", f"{self.harness_url}/swarms/capacity", timeout_s=short_t)
+                if s_ok and isinstance(s_body, dict):
+                    plane["swarms"] = s_body
+                if c_ok and isinstance(c_body, dict):
+                    plane["capacity"] = c_body
+            elif h_err:
+                plane["error"] = h_err
+            planes["adk_harness"] = plane
+
+        if self.fusion_url:
+            f_ok, f_code, f_body, f_err = self._http_json("GET", f"{self.fusion_url}/health", timeout_s=short_t)
+            f_plane: Dict[str, Any] = {"online": bool(f_ok), "url": self.fusion_url, "status": f_code}
+            if f_ok and isinstance(f_body, dict):
+                u_ok, _, u_body, _ = self._http_json("GET", f"{self.fusion_url}/v1/fusion/usage", timeout_s=short_t)
+                if u_ok and isinstance(u_body, dict):
+                    f_plane["usage"] = u_body
+            elif f_err:
+                f_plane["error"] = f_err
+            planes["fusion"] = f_plane
+
+        if self.microsec_url:
+            m_ok, m_code, m_body, m_err = self._http_json("GET", f"{self.microsec_url}/health", timeout_s=short_t)
+            m_plane: Dict[str, Any] = {
+                "online": bool(m_ok or planes.get("fusion", {}).get("online")),
+                "url": self.microsec_url,
+                "status": m_code,
+                "local_fallback": True,
+            }
+            if m_ok and isinstance(m_body, dict):
+                m_plane["health"] = m_body
+            elif m_err:
+                m_plane["error"] = m_err
+            planes["microsec"] = m_plane
+
+        if include_edge:
+            if self.swarm10k_url:
+                k10_ok, k10_code, k10_body, k10_err = self._http_json("GET", f"{self.swarm10k_url}/health", timeout_s=short_t)
+                planes["swarm10k"] = {
+                    "online": bool(k10_ok),
+                    "url": self.swarm10k_url,
+                    "status": k10_code,
+                    **({"health": k10_body} if isinstance(k10_body, dict) else {}),
+                    **({"error": k10_err} if k10_err and not k10_ok else {}),
+                }
+            if self.swarm100k_url:
+                k100_ok, k100_code, k100_body, k100_err = self._http_json("GET", f"{self.swarm100k_url}/health", timeout_s=short_t)
+                k100_st_ok, _, k100_st, _ = (
+                    self._http_json("GET", f"{self.swarm100k_url}/api/swarm100k/status", timeout_s=short_t)
+                    if k100_ok
+                    else (False, 0, None, "")
+                )
+                planes["swarm100k"] = {
+                    "online": bool(k100_ok),
+                    "url": self.swarm100k_url,
+                    "status": k100_code,
+                    **({"health": k100_body} if isinstance(k100_body, dict) else {}),
+                    **({"swarm_status": k100_st} if k100_st_ok and isinstance(k100_st, dict) else {}),
+                    **({"error": k100_err} if k100_err and not k100_ok else {}),
+                }
+
+        return planes
+
     def probe_integrations(self) -> Dict[str, Any]:
         """Run concurrent live health probes across OmniVision, contextd, Mission Control, awsh-agent, and awdesk."""
         probes = {
@@ -1272,6 +1579,8 @@ class OmniVisionNeuronBridge:
                     services[name] = {"online": False, "error": str(exc)}
 
         online_count = sum(1 for svc in services.values() if bool(svc.get("online")))
+        awxr_probe = self._probe_awxr()
+        swarm_planes = self.probe_swarm_planes(include_edge=False)
         with self._stats_lock:
             stats = {
                 "pulses_emitted": self._pulses_emitted,
@@ -1286,6 +1595,8 @@ class OmniVisionNeuronBridge:
             "online_count": online_count,
             "total_services": len(services),
             "services": services,
+            "extended_services": {"awxr": awxr_probe},
+            "swarm_planes": swarm_planes,
             "stats": stats,
         }
         with self._stats_lock:

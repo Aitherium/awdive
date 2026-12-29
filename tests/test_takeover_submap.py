@@ -13,28 +13,17 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 from unittest import mock
 
-LIB_DIR = (Path.home() / ".local" / "lib").resolve()
+_TESTS_DIR = str(Path(__file__).resolve().parent)
+if _TESTS_DIR not in sys.path:
+    sys.path.insert(0, _TESTS_DIR)
+from _pkg_isolation import REPO_ROOT as _ROOT, ensure_worktree_pkg, preferred_bin_path  # noqa: E402
+
+LIB_DIR = ensure_worktree_pkg("awdive/daemon.py")
 
 
 def _ensure_live_pkg() -> None:
-    """Force ~/.local/lib ahead of scratch repo and purge stale cached awdive modules."""
-    lib_str = str(LIB_DIR)
-    if lib_str in sys.path:
-        sys.path.remove(lib_str)
-    sys.path.insert(0, lib_str)
-    for mod_name in list(sys.modules):
-        if mod_name == "awdive" or mod_name.startswith("awdive."):
-            mod = sys.modules.get(mod_name)
-            mod_file = getattr(mod, "__file__", None) or ""
-            try:
-                resolved = str(Path(mod_file).resolve()) if mod_file else ""
-            except OSError:
-                resolved = ""
-            if not resolved.startswith(lib_str + "/"):
-                sys.modules.pop(mod_name, None)
-
-
-_ensure_live_pkg()
+    """Prefer repo/worktree package when present, else ~/.local/lib."""
+    ensure_worktree_pkg("awdive/daemon.py")
 
 from awdive import daemon as daemon_mod
 from awdive import wayland_input as wi_mod
@@ -496,9 +485,7 @@ class TestHyprlandConfAndCliVerbs(unittest.TestCase):
 
     def test_cli_esc_tap_failsafe_resets_submap_when_daemon_offline(self) -> None:
         _ensure_live_pkg()
-        cli_path = Path.home() / ".local/bin/awdive"
-        if not cli_path.is_file():
-            cli_path = Path(__file__).resolve().parents[1] / "bin/awdive"
+        cli_path = preferred_bin_path()
         loader = importlib.machinery.SourceFileLoader("awdive_cli", str(cli_path))
         spec = importlib.util.spec_from_loader(loader.name, loader)
         assert spec is not None
@@ -513,9 +500,7 @@ class TestHyprlandConfAndCliVerbs(unittest.TestCase):
 
     def test_cli_privacy_and_scope_verbs_dispatch_payloads(self) -> None:
         _ensure_live_pkg()
-        cli_path = Path.home() / ".local/bin/awdive"
-        if not cli_path.is_file():
-            cli_path = Path(__file__).resolve().parents[1] / "bin/awdive"
+        cli_path = preferred_bin_path()
         loader = importlib.machinery.SourceFileLoader("awdive_cli2", str(cli_path))
         spec = importlib.util.spec_from_loader(loader.name, loader)
         assert spec is not None

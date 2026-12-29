@@ -13,26 +13,12 @@ from unittest import mock
 import numpy as np
 from PIL import Image, ImageDraw
 
-# Ensure live ~/.local/lib package wins even when unittest discover imports repo copy first.
-_LOCAL_LIB = (Path.home() / ".local" / "lib").resolve()
-_ROOT = Path(__file__).resolve().parents[1]
-if (_LOCAL_LIB / "awdive" / "dirty_tiles.py").exists():
-    _local_str = str(_LOCAL_LIB)
-    if _local_str in sys.path:
-        sys.path.remove(_local_str)
-    sys.path.insert(0, _local_str)
-    for _mod_name in list(sys.modules):
-        if _mod_name == "awdive" or _mod_name.startswith("awdive."):
-            _mod = sys.modules.get(_mod_name)
-            _mod_file = getattr(_mod, "__file__", None) or ""
-            try:
-                _is_live = bool(_mod_file) and Path(_mod_file).resolve().is_relative_to(_LOCAL_LIB)
-            except Exception:
-                _is_live = False
-            if not _is_live:
-                sys.modules.pop(_mod_name, None)
-if str(_ROOT) not in sys.path:
-    sys.path.append(str(_ROOT))
+_TESTS_DIR = str(Path(__file__).resolve().parent)
+if _TESTS_DIR not in sys.path:
+    sys.path.insert(0, _TESTS_DIR)
+from _pkg_isolation import REPO_ROOT as _ROOT, ensure_worktree_pkg  # noqa: E402
+
+ensure_worktree_pkg("awdive/dirty_tiles.py")
 
 from awdive import dirty_tiles, screen_stream
 from awdive.dirty_tiles import (
