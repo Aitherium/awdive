@@ -494,12 +494,8 @@ class OmniVisionNeuronBridge:
     def _contextd_post_event(self, payload: Dict[str, Any]) -> Tuple[bool, int, Any, str]:
         if not self.contextd_url:
             return False, 0, None, "disabled"
-        if not self.contextd_url.startswith("unix://"):
-            ok, code, body, err = self._http_json("POST", f"{self.contextd_url}/event", payload)
-            if ok:
-                return ok, code, body, err
-        else:
-            ok, code, body, err = False, 0, None, "unix scheme"
+        # Prefer aitherd-user Unix domain socket first whenever using default or unix:// transport
+        # so live hosts never pay a ConnectionRefused retry against retired TCP :9447.
         sock_path = self._resolve_contextd_sock()
         if sock_path and Path(sock_path).exists():
             u_ok, u_code, u_body, u_err = self._unix_http_json(
@@ -507,7 +503,23 @@ class OmniVisionNeuronBridge:
             )
             if u_ok or self.contextd_url.startswith("unix://"):
                 return u_ok, u_code, u_body, u_err
-        return ok, code, body, err
+        if not self.contextd_url.startswith("unix://"):
+            return self._http_json("POST", f"{self.contextd_url}/event", payload)
+        return False, 0, None, "user.sock unavailable"
+
+    def read_user_context(self) -> Dict[str, Any]:
+        """Read live /context/state from aitherd-user user.sock (<2ms) with retired TCP fallback."""
+        sock_path = self._resolve_contextd_sock()
+        if sock_path and Path(sock_path).exists():
+            for ep in ("/context/state", "/context"):
+                u_ok, _u_code, body, _u_err = self._unix_http_json("GET", sock_path, ep, timeout_s=0.25)
+                if u_ok and isinstance(body, dict) and body.get("ok") is True:
+                    return body
+        if self.contextd_url and not self.contextd_url.startswith("unix://"):
+            ok, _code, body, _err = self._http_json("GET", f"{self.contextd_url}/context", timeout_s=0.25)
+            if ok and isinstance(body, dict):
+                return {"ok": True, "state": body, "recent_events": []}
+        return {"ok": False, "state": {}, "recent_events": []}
 
     def _submit_async(self, fn: Any, *args: Any, **kwargs: Any) -> bool:
         with self._stats_lock:
@@ -545,7 +557,14 @@ class OmniVisionNeuronBridge:
         try:
             if self.observations_path.is_file():
                 obs_exists = True
-                raw_lines = self.observations_path.read_text(encoding="utf-8", errors="replace").splitlines()
+                # Bounded tail-read (64 KiB) so large JSONL logs never blow RAM/latency on every call.
+                max_tail_bytes = max(65536, cap * 1024)
+                st_size = self.observations_path.stat().st_size
+                with self.observations_path.open("rb") as fh:
+                    if st_size > max_tail_bytes:
+                        fh.seek(st_size - max_tail_bytes)
+                        fh.readline()  # discard partial leading line
+                    raw_lines = fh.read().decode("utf-8", errors="replace").splitlines()
                 valid_entries: List[Dict[str, Any]] = []
                 for line in raw_lines:
                     s = line.strip()
@@ -1093,26 +1112,7 @@ class OmniVisionNeuronBridge:
         if not self.contextd_url:
             return {"online": False, "url": "", "error": "disabled"}
 
-        ok, code, health, err = (False, 0, None, "unix scheme")
-        if not self.contextd_url.startswith("unix://"):
-            ok, code, health, err = self._http_json("GET", f"{self.contextd_url}/health")
-
-        if ok and isinstance(health, dict):
-            c_ok, _c_code, ctx, _c_err = self._http_json("GET", f"{self.contextd_url}/context")
-            out: Dict[str, Any] = {
-                "online": True,
-                "url": self.contextd_url,
-                "transport": "http",
-                "service": health.get("service", "awnix-contextd"),
-                "uptime_s": health.get("uptime_s"),
-                "subscribers": health.get("subscribers"),
-            }
-            if c_ok and isinstance(ctx, dict):
-                out["active_app"] = ctx.get("active_app")
-                out["workspace"] = ctx.get("workspace")
-                out["mic_busy"] = bool(ctx.get("mic_busy"))
-            return out
-
+        # Prefer live aitherd-user Unix socket first when default or unix:// transport is active.
         sock_path = self._resolve_contextd_sock()
         if sock_path and Path(sock_path).exists():
             u_ok, u_code, u_health, u_err = self._unix_http_json("GET", sock_path, "/health")
@@ -1145,6 +1145,26 @@ class OmniVisionNeuronBridge:
                 }
             if self.contextd_url.startswith("unix://"):
                 return {"online": False, "url": f"unix://{sock_path}", "status": u_code, "error": u_err}
+
+        ok, code, health, err = (False, 0, None, "unix scheme")
+        if not self.contextd_url.startswith("unix://"):
+            ok, code, health, err = self._http_json("GET", f"{self.contextd_url}/health")
+
+        if ok and isinstance(health, dict):
+            c_ok, _c_code, ctx, _c_err = self._http_json("GET", f"{self.contextd_url}/context")
+            out = {
+                "online": True,
+                "url": self.contextd_url,
+                "transport": "http",
+                "service": health.get("service", "awnix-contextd"),
+                "uptime_s": health.get("uptime_s"),
+                "subscribers": health.get("subscribers"),
+            }
+            if c_ok and isinstance(ctx, dict):
+                out["active_app"] = ctx.get("active_app")
+                out["workspace"] = ctx.get("workspace")
+                out["mic_busy"] = bool(ctx.get("mic_busy"))
+            return out
 
         return {"online": False, "url": self.contextd_url, "status": code, "error": err}
 

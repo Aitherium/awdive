@@ -97,6 +97,73 @@ def hypr_env() -> Dict[str, str]:
     return env
 
 
+def hypr_socket_path(env: Optional[Dict[str, str]] = None) -> Optional[Path]:
+    """Locate Hyprland command Unix socket ($XDG_RUNTIME_DIR/hypr/<sig>/.socket.sock)."""
+    e = env if env is not None else hypr_env()
+    sig = str(e.get("HYPRLAND_INSTANCE_SIGNATURE") or "").strip()
+    if not sig:
+        return None
+    rt = Path(e.get("XDG_RUNTIME_DIR") or str(RT_DIR))
+    sock_p = rt / "hypr" / sig / ".socket.sock"
+    try:
+        return sock_p if sock_p.is_socket() else None
+    except OSError:
+        return None
+
+
+def hypr_ipc_raw(command: str, *, timeout: float = 0.35, env: Optional[Dict[str, str]] = None) -> Optional[str]:
+    """Send a single raw Hyprland IPC command over .socket.sock (0 subprocesses)."""
+    sock_p = hypr_socket_path(env)
+    if sock_p is None:
+        return None
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(timeout)
+            s.connect(str(sock_p))
+            s.sendall(command.encode("utf-8"))
+            chunks: List[bytes] = []
+            total = 0
+            while total < 2 * 1024 * 1024:
+                buf = s.recv(65536)
+                if not buf:
+                    break
+                chunks.append(buf)
+                total += len(buf)
+        return b"".join(chunks).decode("utf-8", errors="replace").strip()
+    except OSError:
+        return None
+
+
+def hypr_batch_snapshot(*, timeout: float = 0.35) -> Optional[Dict[str, Any]]:
+    """Fetch monitors, activewindow, clients, and cursorpos in ONE Hyprland .socket.sock round-trip (<2ms)."""
+    raw = hypr_ipc_raw("[[BATCH]]j/monitors;j/activewindow;j/clients;cursorpos", timeout=timeout)
+    if not raw:
+        return None
+    parts = raw.split("\n\n\n")
+    if len(parts) < 4:
+        return None
+    try:
+        monitors = json.loads(parts[0])
+        active_window = json.loads(parts[1])
+        clients = json.loads(parts[2])
+    except ValueError:
+        return None
+    cpos: Optional[Tuple[int, int]] = None
+    c_raw = parts[3].strip()
+    if "," in c_raw:
+        try:
+            xs, ys = c_raw.split(",", 1)
+            cpos = (int(xs.strip()), int(ys.strip()))
+        except ValueError:
+            cpos = None
+    return {
+        "monitors": monitors if isinstance(monitors, list) else [],
+        "active_window": active_window if isinstance(active_window, dict) else {},
+        "clients": clients if isinstance(clients, list) else [],
+        "cursor_pos": cpos,
+    }
+
+
 def hyprctl(*args: str, timeout: float = 1.2) -> str:
     try:
         r = subprocess.run(
@@ -891,18 +958,42 @@ class WaylandVirtualInput:
                     self.press_key_combo("Return")
                 return True
 
-        # Clipboard-preserving paste fallback for long or Unicode strings
+        # Clipboard-preserving paste fallback for long or Unicode strings.
+        # Only snapshot/restore text/plain so binary image clipboards are never corrupted,
+        # and write a short-lived suppress marker so clipboard history watchers skip synthetic echoes.
         env = hypr_env()
         prev_clip: Optional[bytes] = None
+        has_binary_clip = False
         if shutil.which("wl-paste"):
             try:
-                r = subprocess.run(["wl-paste", "-n"], capture_output=True, timeout=0.5, env=env)
-                if r.returncode == 0:
-                    prev_clip = r.stdout
+                lt = subprocess.run(["wl-paste", "--list-types"], capture_output=True, timeout=0.35, env=env)
+                types_txt = (lt.stdout or b"").decode("utf-8", errors="ignore").lower() if lt.returncode == 0 else ""
+                if any(t in types_txt for t in ("image/png", "image/jpeg", "image/webp")) and "text/plain" not in types_txt:
+                    has_binary_clip = True
+                if not has_binary_clip:
+                    r = subprocess.run(
+                        ["wl-paste", "--no-newline", "--type", "text/plain"],
+                        capture_output=True,
+                        timeout=0.45,
+                        env=env,
+                    )
+                    if r.returncode == 0:
+                        prev_clip = r.stdout
             except Exception:
                 pass
         if shutil.which("wl-copy"):
-            subprocess.run(["wl-copy", "--"], input=s.encode("utf-8"), timeout=1.0, env=env, check=False)
+            suppress_marker = Path(env.get("XDG_RUNTIME_DIR") or str(RT_DIR)) / "awdive-paste-suppress.ts"
+            try:
+                suppress_marker.write_text(f"{time.time():.3f}\n", encoding="utf-8")
+            except OSError:
+                pass
+            subprocess.run(
+                ["wl-copy", "--type", "text/plain", "--"],
+                input=s.encode("utf-8"),
+                timeout=1.0,
+                env=env,
+                check=False,
+            )
             time.sleep(0.04)
             # Terminal apps expect Ctrl+Shift+V; GUI apps expect Ctrl+V
             aw = {}
@@ -916,11 +1007,21 @@ class WaylandVirtualInput:
             if submit:
                 time.sleep(0.06)
                 self.press_key_combo("Return")
-            if prev_clip is not None:
+            if prev_clip is not None and not has_binary_clip:
                 def _restore() -> None:
                     time.sleep(0.35)
                     try:
-                        subprocess.run(["wl-copy", "--"], input=prev_clip, timeout=1.0, env=env, check=False)
+                        suppress_marker.write_text(f"{time.time():.3f}\n", encoding="utf-8")
+                    except OSError:
+                        pass
+                    try:
+                        subprocess.run(
+                            ["wl-copy", "--type", "text/plain", "--"],
+                            input=prev_clip,
+                            timeout=1.0,
+                            env=env,
+                            check=False,
+                        )
                     except Exception:
                         pass
                 threading.Thread(target=_restore, daemon=True).start()

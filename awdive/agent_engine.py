@@ -57,6 +57,7 @@ def _load_optional_module(name: str) -> Any:
 instant_grammar: Any = _load_optional_module("instant_grammar")
 safety_gate: Any = _load_optional_module("safety_gate")
 atspi_tree: Any = _load_optional_module("atspi_tree")
+context_manager: Any = _load_optional_module("context_manager")
 
 
 def _get_instant_grammar() -> Any:
@@ -78,6 +79,13 @@ def _get_atspi_tree() -> Any:
     if atspi_tree is None:
         atspi_tree = _load_optional_module("atspi_tree")
     return atspi_tree
+
+
+def _get_context_manager_mod() -> Any:
+    global context_manager
+    if context_manager is None:
+        context_manager = _load_optional_module("context_manager")
+    return context_manager
 
 
 _INLINE_HARD_DENY_RE = re.compile(
@@ -192,8 +200,18 @@ def _try_awxr_spatial_command(
     return None
 
 
-def _read_clipboard_text(max_chars: int = 180) -> str:
-    """Read current Wayland text/plain clipboard safely (never hangs on binary/image clipboard)."""
+def _read_clipboard_text(max_chars: int = 180, *, sensitive_window: bool = False) -> str:
+    """Read current Wayland text/plain clipboard safely with secret/privacy redaction."""
+    cm_mod = _get_context_manager_mod()
+    if cm_mod is not None and callable(getattr(cm_mod, "safe_read_clipboard", None)):
+        try:
+            info = cm_mod.safe_read_clipboard(sensitive_window=sensitive_window, max_chars=max_chars)
+            if isinstance(info, dict):
+                if info.get("redacted"):
+                    return ""
+                return str(info.get("preview") or "")[:max_chars]
+        except Exception:
+            pass
     try:
         r = subprocess.run(
             ["wl-paste", "--no-newline", "--type", "text/plain"],
@@ -209,16 +227,31 @@ def _read_clipboard_text(max_chars: int = 180) -> str:
     except Exception:
         return ""
 
+OMNI_VISION_MODELS: Tuple[str, ...] = (
+    "aithercore-14b-omni",
+    "aithercore-8b-omni",
+    "aithercore-3b-omni",
+    "aitherzeal-35b",
+    "aitherzeal-35b-v2-128e",
+    "aitherzeal-35b-5070",
+)
+
 AITHERBITS_GROUNDER_MODELS: Tuple[str, ...] = (
     "aitherbits-4b",
+    "aitherbits-4b-v3-omni",
     "aither-bits-4b",
     "bonsai2-4b",
+    "aithercore-3b-omni",
 )
 
 GROUNDER_PREFERRED_MODELS: Tuple[str, ...] = (
     "aitherbits-4b",
+    "aitherbits-4b-v3-omni",
     "aither-bits-4b",
     "bonsai2-4b",
+    "aithercore-3b-omni",
+    "aithercore-8b-omni",
+    "aithercore-14b-omni",
     "aither-grounder",
     "aitherzeal-35b",
     "aither-vision",
@@ -226,8 +259,10 @@ GROUNDER_PREFERRED_MODELS: Tuple[str, ...] = (
 
 GROUNDER_CANDIDATES: List[Tuple[str, str]] = [
     ("http://127.0.0.1:10000/v1/chat/completions", "aitherbits-4b"),
+    ("http://127.0.0.1:10000/v1/chat/completions", "aitherbits-4b-v3-omni"),
     ("http://127.0.0.1:10000/v1/chat/completions", "aither-bits-4b"),
     ("http://127.0.0.1:10000/v1/chat/completions", "bonsai2-4b"),
+    ("http://127.0.0.1:10000/v1/chat/completions", "aithercore-14b-omni"),
     ("http://127.0.0.1:10000/v1/chat/completions", "aitherzeal-35b"),
     ("http://127.0.0.1:8150/v1/chat/completions", "aitherbits-4b"),
     ("http://127.0.0.1:8150/v1/chat/completions", "aitherzeal-35b"),
@@ -237,10 +272,100 @@ GROUNDER_CANDIDATES: List[Tuple[str, str]] = [
 ]
 
 STRUCTURED_FALLBACK_CANDIDATES: List[Tuple[str, str]] = [
+    ("http://127.0.0.1:10000/v1/chat/completions", "aithercore-14b-omni"),
+    ("http://127.0.0.1:10000/v1/chat/completions", "default"),
     ("http://127.0.0.1:8150/v1/chat/completions", "aitherzeal-35b"),
     ("https://127.0.0.1:8150/v1/chat/completions", "inkling-2-mini"),
-    ("http://127.0.0.1:10000/v1/chat/completions", "default"),
 ]
+
+_ENDPOINT_HEALTH_CACHE: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+_ENDPOINT_HEALTH_TTL_S = 5.0
+_MODEL_ROUTER_MOD: Any = False
+
+
+def _load_model_router() -> Any:
+    """Best-effort optional import of shared `awnix_model_router` (zero hard dependency)."""
+    global _MODEL_ROUTER_MOD
+    if _MODEL_ROUTER_MOD is not False:
+        return _MODEL_ROUTER_MOD
+    try:
+        import importlib.util
+        from pathlib import Path as _Path
+
+        try:
+            _MODEL_ROUTER_MOD = importlib.import_module("awnix_model_router")
+            return _MODEL_ROUTER_MOD
+        except Exception:
+            pass
+        home_bin = _Path.home() / ".local" / "bin" / "awnix_model_router.py"
+        if home_bin.is_file():
+            spec = importlib.util.spec_from_file_location("awnix_model_router", str(home_bin))
+            if spec and spec.loader:
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+                _MODEL_ROUTER_MOD = mod
+                return mod
+    except Exception:
+        pass
+    _MODEL_ROUTER_MOD = None
+    return None
+
+
+def _probe_endpoint_health(
+    url_or_base: str,
+    *,
+    timeout_s: float = 0.5,
+    force: bool = False,
+) -> Dict[str, Any]:
+    """Read `/health` for vision/mmproj/slot/VRAM metadata (cached 5s, fails soft to {})."""
+    raw = str(url_or_base or "").strip().rstrip("/")
+    if not raw:
+        return {}
+    for suffix in ("/v1/chat/completions", "/chat/completions", "/v1"):
+        if raw.endswith(suffix):
+            raw = raw[: -len(suffix)]
+            break
+    base = raw.rstrip("/")
+    if not base:
+        return {}
+    now = time.monotonic()
+    hit = _ENDPOINT_HEALTH_CACHE.get(base)
+    if hit and not force and (now - hit[0]) < _ENDPOINT_HEALTH_TTL_S:
+        return dict(hit[1])
+
+    out: Dict[str, Any] = {}
+    try:
+        ctx = _ssl_noverify() if base.startswith("https://") else None
+        with urllib.request.urlopen(f"{base}/health", timeout=timeout_s, context=ctx) as resp:
+            doc = json.loads(resp.read(131072).decode("utf-8", errors="replace") or "{}")
+        if isinstance(doc, dict) and (
+            any(k in doc for k in ("engine", "gpu", "n_slots", "mmproj", "vision", "audio_ready", "model", "status"))
+        ):
+            gpu = doc.get("gpu") if isinstance(doc.get("gpu"), dict) else {}
+            ef = ((doc.get("scheduler") or {}).get("engine_features") or {}) if isinstance(doc.get("scheduler"), dict) else {}
+            out = {
+                "model": str(doc.get("model") or "").strip(),
+                "vision": bool(
+                    doc.get("vision")
+                    or doc.get("mmproj")
+                    or doc.get("mmproj_ready")
+                    or doc.get("mmproj_is_pixtral")
+                    or ef.get("vision_ready")
+                ),
+                "has_vision_field": any(
+                    k in doc for k in ("vision", "mmproj", "mmproj_ready", "mmproj_is_pixtral")
+                ) or ("vision_ready" in ef),
+                "audio_ready": bool(doc.get("audio_ready") or doc.get("audio") or ef.get("audio_ready")),
+                "n_slots": int(doc.get("n_slots") or doc.get("vllm_slots_available") or 0),
+                "active_slots": int(doc.get("active_slots") or doc.get("queue_depth") or 0),
+                "vram_free_mb": float(gpu["vram_free_mb"]) if "vram_free_mb" in gpu else None,
+                "vram_used_mb": float(gpu["vram_used_mb"]) if "vram_used_mb" in gpu else None,
+                "vram_total_mb": float(gpu["vram_total_mb"]) if "vram_total_mb" in gpu else None,
+            }
+    except Exception:
+        out = {}
+    _ENDPOINT_HEALTH_CACHE[base] = (now, dict(out))
+    return out
 
 # Qwen/VL vision patch encoders require dims divisible by patch_size * spatial_merge_size (16 * 2 = 32).
 VL_PATCH_ALIGN = 32
@@ -266,13 +391,13 @@ def _is_loopback_url(url: str) -> bool:
 
 
 def _is_local_priority_lane(url: str, model: str = "") -> bool:
-    """Return True for recovered local awzeal (:10000) or loopback AitherBits 4B / Bonsai2 4B lanes."""
+    """Return True for recovered local awzeal (:10000) or loopback Omni / AitherBits 4B / Bonsai2 4B lanes."""
     u = str(url or "").strip().lower()
     if "127.0.0.1:10000" in u or "localhost:10000" in u:
         return True
     if _is_loopback_url(u):
         ml = str(model or "").strip().lower()
-        if ml in AITHERBITS_GROUNDER_MODELS or ml.startswith(("aitherbits", "aither-bits", "bonsai2")):
+        if ml in AITHERBITS_GROUNDER_MODELS or ml.startswith(("aitherbits", "aither-bits", "bonsai2", "aithercore")):
             return True
     return False
 
@@ -828,6 +953,8 @@ def probe_vision_backend(cfg: Dict[str, Any]) -> Tuple[str, str]:
             seen_bases.add(nb)
             probe_bases.append((nb, preferred_ids))
 
+    default_vision_pref: Tuple[str, ...] = (*OMNI_VISION_MODELS, "aither-vision", *AITHERBITS_GROUNDER_MODELS)
+
     custom_fallback: Optional[Tuple[str, str]] = None
     if custom_url:
         u = custom_url.rstrip("/")
@@ -835,9 +962,9 @@ def probe_vision_backend(cfg: Dict[str, Any]) -> Tuple[str, str]:
             u = u + ("/chat/completions" if u.endswith("/v1") else "/v1/chat/completions")
         custom_fallback = (u, custom_model or "aither-vision")
         pref_custom = (
-            (custom_model, "aitherzeal-35b", "aither-vision", *AITHERBITS_GROUNDER_MODELS)
+            (custom_model, *default_vision_pref)
             if custom_model
-            else ("aitherzeal-35b", "aither-vision", *AITHERBITS_GROUNDER_MODELS)
+            else default_vision_pref
         )
         _add_base(u, pref_custom)
 
@@ -852,17 +979,17 @@ def probe_vision_backend(cfg: Dict[str, Any]) -> Tuple[str, str]:
     remote_extra_eps = [ep for ep in extra_eps if isinstance(ep, str) and ep.strip() and not _is_loopback_base(ep)]
 
     for extra in local_extra_eps:
-        _add_base(extra, ("aitherzeal-35b", *AITHERBITS_GROUNDER_MODELS, "aither-vision"))
+        _add_base(extra, default_vision_pref)
     for env_key in ("AITHER_AWZEAL_URL", "AITHER_ROUTER_URL", "AITHER_FUSION_URL"):
         env_val = os.environ.get(env_key, "").strip()
         if env_val:
-            _add_base(env_val, ("aitherzeal-35b", *AITHERBITS_GROUNDER_MODELS, "aither-vision"))
-    _add_base("http://127.0.0.1:10000", ("aitherzeal-35b", *AITHERBITS_GROUNDER_MODELS, "aither-vision"))
-    _add_base("http://127.0.0.1:8150", ("aitherzeal-35b", "aither-vision", *AITHERBITS_GROUNDER_MODELS))
-    _add_base("https://127.0.0.1:8150", ("aitherzeal-35b", "aither-vision", *AITHERBITS_GROUNDER_MODELS))
-    _add_base("http://127.0.0.1:8080", ("default", "aitherzeal-35b", *AITHERBITS_GROUNDER_MODELS))
+            _add_base(env_val, default_vision_pref)
+    _add_base("http://127.0.0.1:10000", default_vision_pref)
+    _add_base("http://127.0.0.1:8150", (*OMNI_VISION_MODELS, "aither-vision", *AITHERBITS_GROUNDER_MODELS))
+    _add_base("https://127.0.0.1:8150", (*OMNI_VISION_MODELS, "aither-vision", *AITHERBITS_GROUNDER_MODELS))
+    _add_base("http://127.0.0.1:8080", ("default", *OMNI_VISION_MODELS, *AITHERBITS_GROUNDER_MODELS))
     for extra in remote_extra_eps:
-        _add_base(extra, ("aitherzeal-35b", *AITHERBITS_GROUNDER_MODELS, "aither-vision"))
+        _add_base(extra, default_vision_pref)
 
     for base, preferred_ids in probe_bases:
         t_out = 1.2 if _is_loopback_base(base) else 1.5
@@ -876,10 +1003,12 @@ def probe_vision_backend(cfg: Dict[str, Any]) -> Tuple[str, str]:
 
 
 def probe_grounder_backend(cfg: Dict[str, Any]) -> Tuple[str, str]:
-    """Resolve or auto-discover a local-first fast UI grounder (AitherBits 4B / Bonsai2 4B / local awzeal :10000).
+    """Resolve or auto-discover a local-first fast UI grounder (AitherBits 4B / AitherCore Omni / local awzeal :10000).
 
     Opt-in by default: returns `("", "")` when `grounder_url` is empty unless `auto_discover_grounder` is True.
     Set `grounder_url="auto"` (or `AWDIVE_GROUNDER_URL=auto`) to auto-discover live local grounder models.
+    When an explicit `grounder_url` is pinned, verifies the configured `grounder_model` against `/v1/models`
+    so stale model IDs never fail silently against a live endpoint.
     """
     raw_url = str(
         cfg.get("grounder_url")
@@ -894,14 +1023,11 @@ def probe_grounder_backend(cfg: Dict[str, Any]) -> Tuple[str, str]:
     auto_flag = raw_url.lower() == "auto" or bool(cfg.get("auto_discover_grounder"))
     if not raw_url and not auto_flag:
         return ("", "")
-    if raw_url and not auto_flag:
-        return (_normalize_completions_url(raw_url), custom_model or "aither-grounder")
 
     ctx = _ssl_noverify()
     preferred_ids: Tuple[str, ...] = (
         (custom_model, *GROUNDER_PREFERRED_MODELS) if custom_model else GROUNDER_PREFERRED_MODELS
     )
-    probe_bases: List[str] = []
 
     def _norm_gbase(raw: str) -> str:
         b = str(raw or "").strip().rstrip("/")
@@ -913,6 +1039,28 @@ def probe_grounder_backend(cfg: Dict[str, Any]) -> Tuple[str, str]:
             b = b[: -len("/v1")]
         return b
 
+    if raw_url and not auto_flag:
+        norm_chat = _normalize_completions_url(raw_url)
+        gbase = _norm_gbase(raw_url)
+        should_verify = (not custom_model) or bool(cfg.get("verify_grounder_models"))
+        if gbase and should_verify:
+            try:
+                with urllib.request.urlopen(
+                    f"{gbase}/v1/models",
+                    timeout=0.8,
+                    context=ctx if gbase.startswith("https://") else None,
+                ) as r:
+                    d = json.loads(r.read().decode("utf-8", "ignore"))
+                models = d.get("data") if isinstance(d, dict) else None
+                if isinstance(models, list) and models:
+                    chosen = _pick_available_model(models, preferred_ids, custom_model or "aither-grounder")
+                    if chosen:
+                        return (norm_chat, chosen)
+            except Exception:
+                pass
+        return (norm_chat, custom_model or "aither-grounder")
+
+    probe_bases: List[str] = []
     extra_eps = list(cfg.get("grounder_endpoints") or [])
     env_eps = os.environ.get("AWDIVE_GROUNDER_ENDPOINTS", "")
     if env_eps:
@@ -1742,6 +1890,7 @@ class AwdiveEngine:
         on_confirm: Optional[Callable[[Optional[Dict[str, Any]]], None]] = None,
         on_speak: Optional[Callable[[str], None]] = None,
         omnivision_reader: Optional[Callable[[], Sequence[str]]] = None,
+        context_mgr: Any = None,
     ) -> None:
         self.cfg = cfg or load_config()
         self.on_state = on_state
@@ -1751,11 +1900,21 @@ class AwdiveEngine:
         self.on_confirm = on_confirm
         self.on_speak = on_speak
         self._omnivision_reader = omnivision_reader
+        if context_mgr is not None:
+            self.context_mgr = context_mgr
+        else:
+            cm_mod = _get_context_manager_mod()
+            self.context_mgr = cm_mod.ContextManager(cfg=self.cfg) if (cm_mod is not None and hasattr(cm_mod, "ContextManager")) else None
 
         self.input = WaylandVirtualInput()
         self.input.set_cursor_callback(self._handle_cursor_step)
-        max_dim = max(1280, tier_target_dims(str(self.cfg.get("speed_tier") or "fastest"))[0])
-        self.stream = LiveScreenStream(fps=float(self.cfg.get("stream_fps") or 3.5), max_dim=max_dim)
+        t_dims = tier_target_dims(str(self.cfg.get("speed_tier") or "fastest"))
+        max_dim = max(1280, t_dims[0])
+        self.stream = LiveScreenStream(
+            fps=float(self.cfg.get("stream_fps") or 3.5),
+            max_dim=max_dim,
+            target_dims=t_dims,
+        )
 
         self._lock = threading.RLock()
         self._phase = "idle"  # idle | seeing | acting | paused_takeover | awaiting_confirm | guide | done | error
@@ -1820,11 +1979,36 @@ class AwdiveEngine:
             except Exception:
                 pass
 
+    def _get_context_mgr(self) -> Any:
+        return getattr(self, "context_mgr", None)
+
+    def rollback_last_action(self) -> Dict[str, Any]:
+        """Safely undo the most recent reversible action recorded in the ActionLedger."""
+        cm = self._get_context_mgr()
+        if cm is None or not hasattr(cm, "ledger"):
+            return {"ok": False, "rolled_back": False, "error": "context ledger unavailable"}
+        return cm.ledger.rollback_latest(
+            key_fn=lambda combo: self.input.press_key_combo(combo),
+            workspace_fn=lambda ws: hyprctl("dispatch", "workspace", str(ws)),
+            scroll_fn=lambda dy: self.input.scroll(
+                *self.input.norm_to_logical(500.0, 500.0),
+                dy=float(dy),
+                dx=0.0,
+                speed="fast",
+            ),
+        )
+
     def reset_session(self) -> None:
         """Reset the rolling prefix-KV conversation turn cache and anchored system prompt."""
         with self._lock:
             self._session_turns.clear()
             self._session_sys_prompt = ""
+        cm = self._get_context_mgr()
+        if cm is not None and hasattr(cm, "compactor"):
+            try:
+                cm.compactor.reset()
+            except Exception:
+                pass
 
     def _use_prefix_cache(self) -> bool:
         return bool(self.cfg.get("use_prefix_cache", True))
@@ -1869,6 +2053,12 @@ class AwdiveEngine:
             })
             if len(self._session_turns) > MAX_SESSION_TURNS:
                 self._session_turns = self._session_turns[-MAX_SESSION_TURNS:]
+        cm = self._get_context_mgr()
+        if cm is not None and hasattr(cm, "compactor"):
+            try:
+                cm.compactor.record_turn(str(user_text), str(assistant_text))
+            except Exception:
+                pass
 
     def _local_first_threshold_ms(self) -> float:
         try:
@@ -1884,13 +2074,26 @@ class AwdiveEngine:
             ema = lat if prev is None else (LANE_EMA_ALPHA * lat + (1.0 - LANE_EMA_ALPHA) * prev)
             self._lane_ema_ms[key] = round(ema, 1)
             self._lane_cooldown_until.pop(key, None)
-            return self._lane_ema_ms[key]
+            out_ema = self._lane_ema_ms[key]
+        router = _load_model_router()
+        if router is not None:
+            try:
+                router.record_lane_result(key[0], key[1], lat, ok=True)
+            except Exception:
+                pass
+        return out_ema
 
     def _demote_lane(self, url: str, model: str, *, cooldown_s: float = LANE_COOLDOWN_S) -> float:
         key = (_normalize_completions_url(url), str(model))
         until = time.monotonic() + max(0.0, float(cooldown_s))
         with self._lock:
             self._lane_cooldown_until[key] = until
+        router = _load_model_router()
+        if router is not None:
+            try:
+                router.record_lane_result(key[0], key[1], 0.0, ok=False, cooldown_s=cooldown_s)
+            except Exception:
+                pass
         return until
 
     def _is_lane_cooled_down(self, url: str, model: str, *, now: Optional[float] = None) -> bool:
@@ -1964,8 +2167,19 @@ class AwdiveEngine:
             prev_vmod = str(self.cfg.get("vision_model") or "")
             self.cfg.update(updates)
             self._mode = str(self.cfg.get("mode") or "drive")
-            max_dim = max(1280, tier_target_dims(str(self.cfg.get("speed_tier") or "fastest"))[0])
-            self.stream.configure(fps=float(self.cfg.get("stream_fps") or 3.5), max_dim=max_dim)
+            t_dims = tier_target_dims(str(self.cfg.get("speed_tier") or "fastest"))
+            max_dim = max(1280, t_dims[0])
+            self.stream.configure(
+                fps=float(self.cfg.get("stream_fps") or 3.5),
+                max_dim=max_dim,
+                target_dims=t_dims,
+            )
+            cm = self._get_context_mgr()
+            if cm is not None and hasattr(cm, "update_cfg"):
+                try:
+                    cm.update_cfg(self.cfg)
+                except Exception:
+                    pass
             self._vision_url, self._vision_model = probe_vision_backend(self.cfg)
             self._grounder_url, self._grounder_model = self._resolve_grounder()
             if (
@@ -2014,6 +2228,14 @@ class AwdiveEngine:
                 "vision_model": self._vision_model,
                 "grounder_url": self._grounder_url,
                 "grounder_model": self._grounder_model,
+                "grounder_dedup_single_slot": bool(
+                    self._grounder_url
+                    and self._vision_url
+                    and _normalize_completions_url(self._grounder_url) == _normalize_completions_url(self._vision_url)
+                    and (
+                        str(self._grounder_model or "").strip().lower() == str(self._vision_model or "").strip().lower()
+                    )
+                ),
                 "last_latency_ms": self._last_latency_ms,
                 "local_first_ms": self._local_first_threshold_ms(),
                 "lane_ema_ms": lane_ema,
@@ -2024,6 +2246,8 @@ class AwdiveEngine:
                 "partial_transcript": self._partial_preview,
                 "stream": self.stream.stats(),
                 "history": list(self._history[-6:]),
+                "context_pins": self.context_mgr.get_pins() if getattr(self, "context_mgr", None) is not None else {},
+                "ledger_count": len(self.context_mgr.ledger.recent(32)) if getattr(self, "context_mgr", None) is not None else 0,
             }
 
     def _trigger_speculative_capture(self) -> None:
@@ -2306,9 +2530,34 @@ class AwdiveEngine:
                 pair = (_normalize_completions_url(ep), cfg_model or "aither-vision")
                 if pair not in candidates:
                     candidates.append(pair)
+        # Optional integration with canonical awnix_model_router (skipped under isolated tests unless opted in)
+        if not os.environ.get("PYTEST_CURRENT_TEST") or os.environ.get("AWDIVE_USE_MODEL_ROUTER"):
+            router = _load_model_router()
+            if router is not None:
+                try:
+                    route = router.select_route("computer_use_vision", needs_vision=True)
+                    if isinstance(route, dict) and route.get("ok"):
+                        for row in [route, *(route.get("fallback_chain") or [])]:
+                            ru = _normalize_completions_url(str(row.get("chat_url") or row.get("base_url") or ""))
+                            rm = str(row.get("model") or "").strip()
+                            if ru and rm and (ru, rm) not in candidates:
+                                candidates.append((ru, rm))
+                except Exception:
+                    pass
+        seen_static_urls = {u for (u, _) in candidates}
         for cu, cm in VISION_CANDIDATES:
+            # Avoid duplicating a live-discovered local :10000 lane under a second static model name
+            if "127.0.0.1:10000" in cu and cu in seen_static_urls:
+                continue
             if (cu, cm) not in candidates:
                 candidates.append((cu, cm))
+        # Filter out permanently blocked providers (Anthropic/Claude)
+        router = _load_model_router()
+        if router is not None and hasattr(router, "is_blocked_provider"):
+            candidates = [
+                (u, m) for (u, m) in candidates
+                if not router.is_blocked_provider(u) and not router.is_blocked_provider(m)
+            ]
         return self._rank_candidates(
             candidates,
             has_explicit_override=bool(cfg_url),
@@ -2385,24 +2634,50 @@ class AwdiveEngine:
             include_cooled=include_cooled,
         )
 
+    def _is_redundant_single_slot_grounder(self, candidates: Sequence[Tuple[str, str]]) -> bool:
+        """Return True when the active grounder points at the exact same single-slot lane as the vision planner.
+
+        Sending a second vision round-trip to an `--n-slots 1` local `:10000` model that just planned the click
+        doubles latency without adding a distinct grounder model.
+        """
+        if not candidates or not self._vision_url:
+            return False
+        v_url = _normalize_completions_url(self._vision_url)
+        v_mod = str(self._vision_model or "").strip().lower()
+        g_url, g_mod = candidates[0]
+        if _normalize_completions_url(g_url) != v_url:
+            return False
+        if str(g_mod or "").strip().lower() == v_mod:
+            return True
+        if _is_loopback_url(v_url):
+            health = _probe_endpoint_health(v_url, timeout_s=0.35)
+            n_slots = int(health.get("n_slots") or 0)
+            if n_slots == 1:
+                return True
+        return False
+
     def _should_refine_click(self, act: Dict[str, Any]) -> bool:
         """Return True when a click action should be refined via the fast local grounder."""
-        if not self._resolve_grounder_candidates():
-            return False
         label = str(act.get("label") or act.get("target") or "").strip()
         if not label:
             return False
-        if bool(act.get("refine_grounding")) or bool(self.cfg.get("refine_grounding")):
-            return True
-        if bool(act.get("high_confidence")):
+        explicit_refine = bool(act.get("refine_grounding")) or bool(self.cfg.get("refine_grounding"))
+        if not explicit_refine:
+            if bool(act.get("high_confidence")):
+                return False
+            if "confidence" in act and act.get("confidence") is not None:
+                try:
+                    if float(act["confidence"]) >= 0.85:
+                        return False
+                except (TypeError, ValueError):
+                    pass
+        candidates = self._resolve_grounder_candidates()
+        if not candidates:
             return False
-        if "confidence" in act and act.get("confidence") is not None:
-            try:
-                if float(act["confidence"]) >= 0.85:
-                    return False
-                return True
-            except (TypeError, ValueError):
-                return True
+        if explicit_refine:
+            return True
+        if self._is_redundant_single_slot_grounder(candidates):
+            return False
         # No high-confidence marker provided (or missing coords) -> refine via configured grounder
         return True
 
@@ -2823,10 +3098,30 @@ class AwdiveEngine:
                     ov_notes = [str(x) for x in ov_raw][:2]
             except Exception:
                 ov_notes = None
+        cm = self._get_context_mgr()
+        use_ctx_env = cm is not None and bool(self.cfg.get("use_context_envelope", True))
         clip_note: Optional[str] = None
         if self._last_copy_ran or _CLIPBOARD_GOAL_RE.search(user_goal or ""):
-            cur_clip = _read_clipboard_text()
-            if self._last_copy_ran:
+            aw_meta = getattr(frame, "active_window", None)
+            sens_win = False
+            if isinstance(aw_meta, dict) and context_manager is not None and callable(getattr(context_manager, "is_sensitive_window_meta", None)):
+                try:
+                    sens_win = bool(
+                        self.cfg.get("privacy_mask", True)
+                        and context_manager.is_sensitive_window_meta(
+                            str(aw_meta.get("class") or ""),
+                            str(aw_meta.get("title") or ""),
+                        )
+                    )
+                except Exception:
+                    sens_win = False
+            try:
+                cur_clip = _read_clipboard_text(sensitive_window=sens_win)
+            except TypeError:
+                cur_clip = _read_clipboard_text()
+            if sens_win:
+                clip_note = "[REDACTED BY PRIVACY SHIELD]"
+            elif self._last_copy_ran:
                 if cur_clip and cur_clip != self._pre_task_clipboard:
                     clip_note = f'"{cur_clip[:140]}" ({len(cur_clip)} chars) [UPDATED after copy]'
                 else:
@@ -2838,19 +3133,47 @@ class AwdiveEngine:
             elif cur_clip:
                 clip_note = f'"{cur_clip[:100]}" ({len(cur_clip)} chars)'
 
-        ctx_lines = build_planner_context(
-            frame,
-            user_goal,
-            step=self._step + 1,
-            max_steps=max_steps,
-            history=self._history,
-            steer_notes=steer_notes,
-            speed_tier=speed_tier,
-            ocr_items=vlm_ocr_items,
-            dom_elements=dom_elements,
-            clipboard_note=clip_note,
-            omnivision_notes=ov_notes,
-        )
+        if use_ctx_env:
+            env = cm.capture_envelope(
+                frame=frame,
+                goal=user_goal,
+                speed_tier=speed_tier,
+                source_surface="awdive",
+                include_elements=True,
+                include_clipboard=False,
+                run_id=int(run_id or self._run_id),
+                step=self._step + 1,
+                dom_elements=dom_elements,
+                ocr_items=vlm_ocr_items,
+                fresh=True,
+            )
+            ctx_lines, _budget_meta = cm.format_for_planner(
+                env,
+                user_goal=user_goal,
+                step=self._step + 1,
+                max_steps=max_steps,
+                cursor_norm=getattr(frame, "cursor_norm", (500, 500)),
+                delta_score=float(getattr(frame, "delta_score", 0.0) or 0.0),
+                open_windows=getattr(frame, "open_windows", ()) or (),
+                steer_notes=steer_notes,
+                omnivision_notes=ov_notes or (),
+                clipboard_note=clip_note,
+                speed_tier=speed_tier,
+            )
+        else:
+            ctx_lines = build_planner_context(
+                frame,
+                user_goal,
+                step=self._step + 1,
+                max_steps=max_steps,
+                history=self._history,
+                steer_notes=steer_notes,
+                speed_tier=speed_tier,
+                ocr_items=vlm_ocr_items,
+                dom_elements=dom_elements,
+                clipboard_note=clip_note,
+                omnivision_notes=ov_notes,
+            )
         user_text = "\n".join(ctx_lines)
         img_b64, _, _ = _prepare_vlm_image_b64(frame, speed_tier=speed_tier)
         dirty_crop = _select_dirty_crop(frame, cfg=self.cfg, speed_tier=speed_tier)
@@ -2990,19 +3313,47 @@ class AwdiveEngine:
             if _is_stale():
                 return {"thought": "", "actions": []}
             ocr_items = vlm_ocr_items if vlm_ocr_items is not None else _extract_ocr_boxes(frame, max_items=45)
-            ocr_ctx_lines = build_planner_context(
-                frame,
-                user_goal,
-                step=self._step + 1,
-                max_steps=max_steps,
-                history=self._history,
-                steer_notes=steer_notes,
-                speed_tier=speed_tier,
-                ocr_items=ocr_items,
-                dom_elements=dom_elements,
-                clipboard_note=clip_note,
-                omnivision_notes=ov_notes,
-            )
+            if use_ctx_env:
+                ocr_env = cm.capture_envelope(
+                    frame=frame,
+                    goal=user_goal,
+                    speed_tier=speed_tier,
+                    source_surface="awdive",
+                    include_elements=True,
+                    include_clipboard=False,
+                    run_id=int(run_id or self._run_id),
+                    step=self._step + 1,
+                    dom_elements=dom_elements,
+                    ocr_items=ocr_items,
+                    fresh=True,
+                )
+                ocr_ctx_lines, _ = cm.format_for_planner(
+                    ocr_env,
+                    user_goal=user_goal,
+                    step=self._step + 1,
+                    max_steps=max_steps,
+                    cursor_norm=getattr(frame, "cursor_norm", (500, 500)),
+                    delta_score=float(getattr(frame, "delta_score", 0.0) or 0.0),
+                    open_windows=getattr(frame, "open_windows", ()) or (),
+                    steer_notes=steer_notes,
+                    omnivision_notes=ov_notes or (),
+                    clipboard_note=clip_note,
+                    speed_tier=speed_tier,
+                )
+            else:
+                ocr_ctx_lines = build_planner_context(
+                    frame,
+                    user_goal,
+                    step=self._step + 1,
+                    max_steps=max_steps,
+                    history=self._history,
+                    steer_notes=steer_notes,
+                    speed_tier=speed_tier,
+                    ocr_items=ocr_items,
+                    dom_elements=dom_elements,
+                    clipboard_note=clip_note,
+                    omnivision_notes=ov_notes,
+                )
             ocr_user_text = "\n".join(ocr_ctx_lines)
             text_payload: Dict[str, Any] = {
                 "temperature": 0.1,
@@ -3572,6 +3923,25 @@ class AwdiveEngine:
             if timing.line_done_t is None:
                 timing.line_done_t = t_exec_start
 
+        cm = self._get_context_mgr()
+        ledger_idx: Optional[int] = None
+        if cm is not None and hasattr(cm, "ledger"):
+            try:
+                aw_pre = getattr(frame, "active_window", None) if frame is not None else None
+                pre_state = {
+                    "workspace": str((aw_pre or {}).get("workspace") or "") if isinstance(aw_pre, dict) else "",
+                    "app_class": str((aw_pre or {}).get("class") or "") if isinstance(aw_pre, dict) else "",
+                    "title": str((aw_pre or {}).get("title") or "")[:80] if isinstance(aw_pre, dict) else "",
+                }
+                ledger_idx = cm.ledger.record_pre(
+                    act,
+                    run_id=int(run_id or self._run_id),
+                    step=self._step,
+                    pre_state=pre_state,
+                )
+            except Exception:
+                ledger_idx = None
+
         def _finish(
             summary: str,
             should_finish: bool,
@@ -3589,6 +3959,11 @@ class AwdiveEngine:
                 status=status,
                 extra=extra,
             )
+            if ledger_idx is not None and cm is not None and hasattr(cm, "ledger"):
+                try:
+                    cm.ledger.finalize_post(ledger_idx, status=status, summary=summary)
+                except Exception:
+                    pass
             return (summary, should_finish)
 
         # In Guide mode, silently block mutating actions
@@ -3894,14 +4269,14 @@ class AwdiveEngine:
     def _try_instant_fast_path(
         self,
         goal_snapshot: str,
-        frame: ScreenFrame,
+        frame: Optional[ScreenFrame],
         *,
         run_id: int,
         stop_ev: threading.Event,
     ) -> bool:
-        """Attempt <1ms Instant Command Grammar match before any LLM call.
+        """Attempt <1ms Instant Command Grammar match before any screen-capture or LLM call.
 
-        Returns True if the command was matched and handled (0 LLM calls).
+        Returns True if the command was matched and handled (0 LLM calls, 0 screenshot tax).
         """
         if self._mode == "guide":
             return False
@@ -3909,7 +4284,15 @@ class AwdiveEngine:
         match_fn = getattr(ig, "match_instant_command", None) if ig is not None else None
         match = None
         if callable(match_fn):
-            aw = getattr(frame, "active_window", None)
+            aw = getattr(frame, "active_window", None) if frame is not None else None
+            if not isinstance(aw, dict):
+                try:
+                    from .wayland_input import hypr_batch_snapshot
+                    snap = hypr_batch_snapshot(timeout_s=0.12)
+                    if isinstance(snap, dict) and isinstance(snap.get("activewindow"), dict):
+                        aw = snap["activewindow"]
+                except Exception:
+                    aw = None
             active_app = str(aw.get("class") or aw.get("title") or "").strip() if isinstance(aw, dict) else ""
             try:
                 match = match_fn(
@@ -4041,6 +4424,12 @@ class AwdiveEngine:
                     self._status_text = f"Seeing · Step {self._step + 1}"
                 self._emit_state()
 
+                # 0-ms Instant Command Grammar + awxr spatial fast-path BEFORE screen capture (zero grim/VLM tax!)
+                if self._step == 0 and not steer:
+                    cached_fr = getattr(self.stream, "_latest", None)
+                    if self._try_instant_fast_path(goal_snapshot, cached_fr, run_id=run_id, stop_ev=stop_ev):
+                        return
+
                 frame = self.stream.get_latest(max_age_s=0.45)
                 if not self._is_run_current(run_id, stop_ev):
                     return
@@ -4054,13 +4443,27 @@ class AwdiveEngine:
                 frame_age_s = max(0.0, min(2.0, time.time() - float(getattr(frame, "ts", time.time()) or time.time())))
                 frame_t = max(0.0, now_t - frame_age_s)
 
-                # Update app_response_t on previous action when screen reacted
+                # Post-action verification: update app_response_t and ActionLedger on next live frame
+                dirty_pct = getattr(frame, "dirty_pct", None)
+                delta_score = float(getattr(frame, "delta_score", 0.0) or 0.0)
                 if self._last_action_timing is not None and self._last_action_timing.app_response_t is None:
-                    dirty_pct = getattr(frame, "dirty_pct", None)
-                    delta_score = float(getattr(frame, "delta_score", 0.0) or 0.0)
                     changed = (dirty_pct is not None and float(dirty_pct) >= DIRTY_SKIP_THRESHOLD_PCT) or delta_score > 0.0
                     if changed:
                         self._last_action_timing.app_response_t = frame_t
+                cm = self._get_context_mgr()
+                if self._step > 0 and cm is not None and hasattr(cm, "ledger"):
+                    try:
+                        aw_post = getattr(frame, "active_window", None)
+                        cm.ledger.mark_latest_verified(
+                            delta_pct=float(dirty_pct or 0.0),
+                            post_state={
+                                "workspace": str((aw_post or {}).get("workspace") or "") if isinstance(aw_post, dict) else "",
+                                "app_class": str((aw_post or {}).get("class") or "") if isinstance(aw_post, dict) else "",
+                                "title": str((aw_post or {}).get("title") or "")[:80] if isinstance(aw_post, dict) else "",
+                            },
+                        )
+                    except Exception:
+                        pass
 
                 if self._should_skip_unchanged_frame(
                     frame,
@@ -4083,11 +4486,6 @@ class AwdiveEngine:
                     stop_ev.wait(max(0.01, settle_s))
                     continue
                 consecutive_unchanged_skips = 0
-
-                # 0-ms Instant Command Grammar fast-path (zero LLM calls, routed through safety gate!)
-                if self._step == 0 and not steer:
-                    if self._try_instant_fast_path(goal_snapshot, frame, run_id=run_id, stop_ev=stop_ev):
-                        return
 
                 want_stream = self._streaming_enabled()
                 streamed_finished = False

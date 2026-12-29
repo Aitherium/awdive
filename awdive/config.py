@@ -1,4 +1,4 @@
-"""Configuration, settings persistence, and live awnix/AitherOS/UprizeOS theme sync."""
+"""Configuration, settings persistence, schema migrations, and live 4-tier OS theme sync."""
 from __future__ import annotations
 
 import copy
@@ -11,8 +11,12 @@ from typing import Any, Dict, Tuple
 HOME = Path.home()
 RT_DIR = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
 CFG_DIR = HOME / ".config" / "awnix"
+AITHER_CFG_DIR = HOME / ".config" / "aither"
 AWDIVE_CFG_PATH = CFG_DIR / "awdive.json"
-DESKTOP_CFG_PATH = CFG_DIR / "desktop.json"
+# Canonical live desktop config path (~/.config/aither/desktop.json per shell-contract),
+# with legacy fallback to ~/.config/awnix/desktop.json when absent.
+DESKTOP_CFG_PATH = AITHER_CFG_DIR / "desktop.json"
+LEGACY_DESKTOP_CFG_PATH = CFG_DIR / "desktop.json"
 DARKGLASS_LIVE_PATH = CFG_DIR / "theme" / "darkglass-live.json"
 STATE_DIR = HOME / ".local" / "state" / "awnix" / "awdive"
 SOCK_PATH = RT_DIR / "awdive.sock"
@@ -25,12 +29,16 @@ HTTP_PORT = int(
 )
 HTTP_HOST = "127.0.0.1"
 
+CONFIG_SCHEMA_VERSION = 2
+
+_STALE_V1_PINNED_MODELS = frozenset({"aitherbits-4b-v3-omni", "aither-bits-4b", "bonsai-selfhost"})
+
 DEFAULT_CONFIG: Dict[str, Any] = {
-    "schema": 1,
+    "schema": CONFIG_SCHEMA_VERSION,
     "mode": "drive",              # "drive" (autonomous) | "guide" (annotations only)
     "speed_tier": "fastest",      # "balanced" (1280px) | "fastest" (960px + batching)
     "cursor_speed": "fast",       # "smooth" | "fast" | "instant"
-    "overlay_color": "auto",      # "auto" (syncs to UprizeOS/AitherOS/awnix) | hex "#10b981"
+    "overlay_color": "auto",      # "auto" (syncs to HomeOS/AitherOS/UprizeOS/FAIRIES) | hex "#10b981"
     "voice_feedback": True,       # speak concise replies / narration via local TTS
     "auto_listen": False,         # auto-start mic when HUD opens via Ctrl+Space
     "takeover_threshold_px": 22,  # physical mouse drift px that yields control to user
@@ -39,19 +47,25 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "max_steps": 18,
     "stream_fps": 4.0,
     "vision_url": "",             # empty = auto-discover fastest live vision lane
-    "vision_model": "",           # empty = auto-select (aither-vision / local mmproj)
+    "vision_model": "",           # empty = auto-select (active local omni / mmproj)
     "vision_endpoints": [],       # optional failover vision endpoints (e.g. AitherMesh peers)
     "privacy_mask": True,         # redact sensitive windows (password managers, banking, .env)
     "scope_window": "",           # empty = full monitor; class/title restricts capture scope
     "send_dirty_crops": True,     # attach 32-aligned high-res dirty crop on localized UI changes
     "use_prefix_cache": True,     # keep rolling prefix-KV session + cache_prompt=True
     "grounder_url": "",           # empty = disabled; "auto" or URL enables 2-tier fast grounder
-    "grounder_model": "",         # empty = auto-select (aitherbits-4b / bonsai2-4b / local awzeal)
+    "grounder_model": "",         # empty = auto-select (verified against live /v1/models)
     "stt_ws_url": "",             # optional streaming WebSocket STT endpoint
     "local_first_ms": 1800,       # EMA latency threshold (ms) to prioritize healthy local lanes
     "stt_url": f"http://127.0.0.1:{os.environ.get('AWNIX_STT_PORT', '10004')}/v1/audio/transcriptions",
     "tts_url": f"http://127.0.0.1:{os.environ.get('AWNIX_STT_PORT', '10004')}/v1/audio/speech",
     "agent_url": f"http://127.0.0.1:{os.environ.get('AWNIX_AGENT_PORT', '10001')}/chat",
+    # Computer-Use Context Management defaults (shared with context_manager / Action Bar)
+    "context_token_budget_fastest": 900,
+    "context_token_budget_balanced": 1800,
+    "context_pin_window": "",
+    "context_redact_clipboard": True,
+    "context_max_history_turns": 6,
 }
 
 OVERLAY_COLOR_PRESETS: Dict[str, Tuple[str, str]] = {
@@ -59,6 +73,7 @@ OVERLAY_COLOR_PRESETS: Dict[str, Tuple[str, str]] = {
     "hearth": ("Hearth Amber", "#f4a261"),
     "uprize": ("UprizeOS Emerald", "#10b981"),
     "aither": ("AitherOS Cyan", "#00e5ff"),
+    "fairies": ("FAIRIES Gold", "#e8b04a"),
     "amber": ("Solar Amber", "#f59e0b"),
     "rose": ("Crimson Pulse", "#fb7185"),
     "violet": ("Amethyst", "#a855f7"),
@@ -77,8 +92,49 @@ def hex_to_rgb01(hex_color: str, fallback: Tuple[float, float, float] = (0.063, 
         return fallback
 
 
+def _is_local_10000_url(url: Any) -> bool:
+    u = str(url or "").strip().lower()
+    return "127.0.0.1:10000" in u or "localhost:10000" in u
+
+
+def _migrate_v1_to_v2(cfg: Dict[str, Any]) -> bool:
+    """One-time schema 1 -> 2 migration repairing stale local model pins & 8000ms threshold.
+
+    Preserves all later explicit user opt-ins once `schema >= 2`.
+    """
+    try:
+        ver = int(cfg.get("schema") or 1)
+    except (TypeError, ValueError):
+        ver = 1
+    if ver >= CONFIG_SCHEMA_VERSION:
+        return False
+
+    v_url = str(cfg.get("vision_url") or "").strip()
+    v_model = str(cfg.get("vision_model") or "").strip().lower()
+    if (not v_url or _is_local_10000_url(v_url)) and v_model in _STALE_V1_PINNED_MODELS:
+        cfg["vision_model"] = ""
+
+    g_url = str(cfg.get("grounder_url") or "").strip()
+    g_model = str(cfg.get("grounder_model") or "").strip().lower()
+    if _is_local_10000_url(g_url) and g_model in _STALE_V1_PINNED_MODELS:
+        cfg["grounder_url"] = "auto"
+        cfg["grounder_model"] = ""
+
+    try:
+        lfm = float(cfg.get("local_first_ms") or DEFAULT_CONFIG["local_first_ms"])
+        if lfm >= 5000.0:
+            cfg["local_first_ms"] = DEFAULT_CONFIG["local_first_ms"]
+    except (TypeError, ValueError):
+        cfg["local_first_ms"] = DEFAULT_CONFIG["local_first_ms"]
+
+    cfg["schema"] = CONFIG_SCHEMA_VERSION
+    return True
+
+
 def load_config(path: Path = AWDIVE_CFG_PATH) -> Dict[str, Any]:
     cfg = copy.deepcopy(DEFAULT_CONFIG)
+    migrated = False
+    target_write_path: Path | None = None
     try:
         read_path = path
         if not read_path.is_file() and path == AWDIVE_CFG_PATH:
@@ -88,22 +144,48 @@ def load_config(path: Path = AWDIVE_CFG_PATH) -> Dict[str, Any]:
         if read_path.is_file():
             raw = json.loads(read_path.read_text(encoding="utf-8", errors="ignore"))
             if isinstance(raw, dict):
+                if "schema" not in raw:
+                    cfg["schema"] = 1
                 for k, v in raw.items():
                     if k in cfg or k == "schema":
                         cfg[k] = v
+                migrated = _migrate_v1_to_v2(cfg)
+                if migrated and read_path == path:
+                    target_write_path = path
     except Exception:
         pass
+
+    if migrated and target_write_path is not None:
+        try:
+            save_config(cfg, path=target_write_path)
+        except Exception:
+            pass
     return cfg
 
 
 def save_config(cfg: Dict[str, Any], path: Path = AWDIVE_CFG_PATH) -> Dict[str, Any]:
     merged = copy.deepcopy(DEFAULT_CONFIG)
     merged.update(cfg)
+    try:
+        merged["schema"] = max(CONFIG_SCHEMA_VERSION, int(merged.get("schema") or CONFIG_SCHEMA_VERSION))
+    except (TypeError, ValueError):
+        merged["schema"] = CONFIG_SCHEMA_VERSION
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(merged, indent=2) + "\n", encoding="utf-8")
     os.replace(tmp, path)
     return merged
+
+
+def normalize_ui_shell(raw: Any) -> str:
+    shell = str(raw or "aitheros").strip().lower()
+    if shell in ("hearth", "homeos", "home", "hearth-family", "aither-hearth", "family", "seed"):
+        return "hearth"
+    if shell in ("fairies", "fairy", "hpc", "cluster"):
+        return "fairies"
+    if shell in ("uprizeos", "uprize", "enterprise", "activity"):
+        return "uprizeos"
+    return "aitheros"
 
 
 def load_os_theme(
@@ -112,7 +194,7 @@ def load_os_theme(
     darkglass_path: Path = DARKGLASS_LIVE_PATH,
     desktop_path: Path = DESKTOP_CFG_PATH,
 ) -> Dict[str, Any]:
-    """Load live theme and brand identity from awnix / AitherOS / Zen Mode / UprizeOS."""
+    """Load live theme and brand identity from HomeOS / AitherOS / UprizeOS / FAIRIES."""
     theme: Dict[str, Any] = {
         "preset": "aitheros",
         "ui_shell": "aitheros",
@@ -153,20 +235,20 @@ def load_os_theme(
     except Exception:
         pass
 
+    eff_desktop = desktop_path
+    if not eff_desktop.is_file() and desktop_path == DESKTOP_CFG_PATH and LEGACY_DESKTOP_CFG_PATH.is_file():
+        eff_desktop = LEGACY_DESKTOP_CFG_PATH
+
     try:
-        if desktop_path.is_file():
-            dc = json.loads(desktop_path.read_text(encoding="utf-8", errors="ignore"))
+        if eff_desktop.is_file():
+            dc = json.loads(eff_desktop.read_text(encoding="utf-8", errors="ignore"))
             if isinstance(dc, dict):
-                shell = str(dc.get("ui_shell") or "aitheros").strip().lower()
-                if shell in ("hearth-family", "aither-hearth", "family", "seed"):
-                    shell = "hearth"
-                elif shell not in ("hearth", "uprizeos", "aitheros"):
-                    shell = "aitheros"
+                shell = normalize_ui_shell(dc.get("ui_shell") or dc.get("ui_mode") or "aitheros")
                 theme["ui_shell"] = shell
 
                 lm = str(dc.get("layout_mode") or "").strip().lower()
                 mods = dc.get("modules") if isinstance(dc.get("modules"), dict) else {}
-                if shell == "hearth":
+                if shell in ("hearth", "fairies"):
                     is_zen = lm in ("minimal", "zen")
                 else:
                     is_zen = lm in ("minimal", "zen") or (
@@ -193,7 +275,7 @@ def load_os_theme(
                     theme["kicker_brand"] = "ZEN · HEARTH" if is_zen else "HEARTH"
                     theme["kicker_glyph"] = "✦" if is_zen else "✿"
                 elif shell == "uprizeos":
-                    if str(theme.get("preset") or "").lower() in ("aitheros", "hearth", ""):
+                    if str(theme.get("preset") or "").lower() in ("aitheros", "hearth", "fairies", ""):
                         theme["preset"] = "uprizeos"
                         theme["bg_deep"] = "#080a0c"
                         theme["bg_base"] = "#0e1115"
@@ -202,9 +284,22 @@ def load_os_theme(
                     theme["brand_name"] = "Zen · UprizeOS" if is_zen else "UprizeOS"
                     theme["kicker_brand"] = "ZEN · UPRIZEOS" if is_zen else "UPRIZEOS"
                     theme["kicker_glyph"] = "✦" if is_zen else "▲"
+                elif shell == "fairies":
+                    if str(theme.get("preset") or "").lower() != "fairies":
+                        theme["preset"] = "fairies"
+                        theme["bg_deep"] = "#040610"
+                        theme["bg_base"] = "#080c1c"
+                        theme["bg_surface"] = "#0e142a"
+                        theme["bg_elevated"] = "#161f3d"
+                        theme["accent"] = "#e8b04a"
+                        theme["accent_alt"] = "#38bdf8"
+                        theme["border"] = "#1e293b"
+                    theme["brand_name"] = "Zen · FAIRIES" if is_zen else "✦ FAIRIES"
+                    theme["kicker_brand"] = "ZEN · FAIRIES" if is_zen else "FAIRIES"
+                    theme["kicker_glyph"] = "✦"
                 else:
-                    # Guard against stale uprizeos/hearth darkglass-live.json after switching back to AitherOS/Zen
-                    if str(theme.get("preset") or "").lower() in ("uprizeos", "hearth"):
+                    # Guard against stale uprizeos/hearth/fairies darkglass-live.json after switching back to AitherOS/Zen
+                    if str(theme.get("preset") or "").lower() in ("uprizeos", "hearth", "fairies"):
                         theme["preset"] = "aitheros"
                         theme["bg_deep"] = "#080a0c"
                         theme["bg_base"] = "#0e1115"
@@ -216,7 +311,7 @@ def load_os_theme(
                         theme["kicker_glyph"] = "✦"
                     else:
                         if str(theme.get("kicker_brand") or "").upper() in (
-                            "", "UPRIZEOS", "HEARTH", "ZEN", "ZEN · UPRIZEOS", "ZEN · HEARTH"
+                            "", "UPRIZEOS", "HEARTH", "FAIRIES", "ZEN", "ZEN · UPRIZEOS", "ZEN · HEARTH", "ZEN · FAIRIES"
                         ):
                             theme["brand_name"] = "AitherOS"
                             theme["kicker_brand"] = "AITHEROS"

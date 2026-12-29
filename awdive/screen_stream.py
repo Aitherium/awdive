@@ -26,7 +26,18 @@ from PIL import Image, ImageDraw
 
 from .atspi_tree import collect_atspi_elements, evict_element_ids
 from .dirty_tiles import DEFAULT_DIFF_THRESHOLD, DEFAULT_MAX_CROPS, DirtyTileTracker
-from .wayland_input import get_cursor_pos, get_focused_monitor, hypr_env, hyprctl, monitor_logical_bounds
+from .wayland_input import (
+    get_cursor_pos,
+    get_focused_monitor,
+    hypr_batch_snapshot,
+    hypr_env,
+    hyprctl,
+    monitor_logical_bounds,
+)
+
+_DEFAULT_HYPRCTL = hyprctl
+_DEFAULT_GET_FOCUSED_MONITOR = get_focused_monitor
+_DEFAULT_GET_CURSOR_POS = get_cursor_pos
 
 _RT_DIR = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
 
@@ -890,6 +901,7 @@ class LiveScreenStream:
         max_dim: int = 960,
         quality: int = 72,
         *,
+        target_dims: Optional[Tuple[int, int]] = None,
         privacy_mask: bool = True,
         scope_window: Optional[str] = None,
         dirty_threshold: float = DEFAULT_DIFF_THRESHOLD,
@@ -897,9 +909,14 @@ class LiveScreenStream:
     ) -> None:
         self._fps = max(1.0, min(10.0, float(fps)))
         self._max_dim = max(512, min(1600, int(max_dim)))
+        if target_dims is not None and int(target_dims[0]) >= 64 and int(target_dims[1]) >= 64:
+            self._target_dims: Optional[Tuple[int, int]] = (int(target_dims[0]), int(target_dims[1]))
+        else:
+            self._target_dims = None
         self._quality = max(45, min(92, int(quality)))
         self._privacy_mask = bool(privacy_mask)
         self._scope_window = self._normalize_scope(scope_window)
+        self._last_scope_missing: Optional[str] = None
         self._lock = threading.Lock()
         self._dirty_lock = threading.Lock()
         self._stop = threading.Event()
@@ -960,6 +977,7 @@ class LiveScreenStream:
         *,
         fps: Optional[float] = None,
         max_dim: Optional[int] = None,
+        target_dims: Optional[Tuple[int, int]] = None,
         quality: Optional[int] = None,
         privacy_mask: Optional[bool] = None,
         scope_window: Optional[str] = None,
@@ -970,6 +988,9 @@ class LiveScreenStream:
                 self._fps = max(1.0, min(10.0, float(fps)))
             if max_dim is not None:
                 self._max_dim = max(512, min(1600, int(max_dim)))
+            if target_dims is not None:
+                tw, th = int(target_dims[0]), int(target_dims[1])
+                self._target_dims = (tw, th) if (tw >= 64 and th >= 64) else None
             if quality is not None:
                 self._quality = max(45, min(92, int(quality)))
             if privacy_mask is not None:
@@ -978,6 +999,7 @@ class LiveScreenStream:
                 new_scope = self._normalize_scope(scope_window)
                 if new_scope != self._scope_window:
                     self._scope_window = new_scope
+                    self._last_scope_missing = None
                     self._prev_thumb = None
                     reset_dirty = True
         if reset_dirty:
@@ -1011,11 +1033,28 @@ class LiveScreenStream:
         t0 = time.monotonic()
         with self._lock:
             max_dim = self._max_dim
+            target_dims = self._target_dims
             quality = self._quality
             privacy_enabled = self._privacy_mask
             scope_target = self._scope_window
 
-        mon = get_focused_monitor()
+        # Fast path: single batched Hyprland .socket.sock round-trip (<2ms vs 4 subprocess forks)
+        # when hyprctl helpers have not been monkeypatched by tests.
+        batch_snap: Optional[Dict[str, Any]] = None
+        if (
+            hyprctl is _DEFAULT_HYPRCTL
+            and get_focused_monitor is _DEFAULT_GET_FOCUSED_MONITOR
+            and get_cursor_pos is _DEFAULT_GET_CURSOR_POS
+        ):
+            batch_snap = hypr_batch_snapshot()
+
+        if batch_snap is not None:
+            mons = batch_snap.get("monitors") or []
+            mon = next((m for m in mons if isinstance(m, dict) and m.get("focused")), None)
+            if mon is None:
+                mon = next((m for m in mons if isinstance(m, dict)), {"name": "eDP-1", "x": 0, "y": 0, "width": 1920, "height": 1080, "scale": 1.0})
+        else:
+            mon = get_focused_monitor()
         mon_name = str(mon.get("name") or "")
         ox, oy, lw, lh, _ = monitor_logical_bounds(mon)
         active_ws_id: Optional[int] = None
@@ -1033,7 +1072,7 @@ class LiveScreenStream:
         wins: List[Dict[str, Any]] = []
         visible_pids: set[int] = set()
         try:
-            parsed_aw = json.loads(hyprctl("activewindow", "-j") or "{}")
+            parsed_aw = batch_snap["active_window"] if batch_snap is not None else json.loads(hyprctl("activewindow", "-j") or "{}")
             if isinstance(parsed_aw, dict):
                 aw_raw = parsed_aw
                 aw_sensitive = privacy_enabled and is_sensitive_window(aw_raw)
@@ -1043,13 +1082,14 @@ class LiveScreenStream:
                     "workspace": (aw_raw.get("workspace") or {}).get("name") or "",
                     "at": aw_raw.get("at") or [0, 0],
                     "size": aw_raw.get("size") or [0, 0],
+                    "pid": aw_raw.get("pid") or 0,
                 }
                 if aw_raw.get("pid"):
                     visible_pids.add(int(aw_raw["pid"]))
         except Exception:
             pass
         try:
-            parsed_cl = json.loads(hyprctl("clients", "-j") or "[]")
+            parsed_cl = batch_snap["clients"] if batch_snap is not None else json.loads(hyprctl("clients", "-j") or "[]")
             if isinstance(parsed_cl, list):
                 cl_raw = [c for c in parsed_cl if isinstance(c, dict)]
                 for c in cl_raw:
@@ -1094,7 +1134,7 @@ class LiveScreenStream:
                         im, privacy_rects, monitor_bounds=monitor_bounds
                     )
 
-            # 2) Optional window-scoped crop
+            # 2) Optional window-scoped crop — FAIL CLOSED if scoped window is missing!
             scoped_win: Optional[Dict[str, Any]] = None
             if scope_target:
                 scoped_win = resolve_scope_window(
@@ -1103,15 +1143,30 @@ class LiveScreenStream:
                     clients=cl_raw,
                     active_workspace_id=active_ws_id,
                 )
-                if scoped_win is not None:
-                    im, (eff_ox, eff_oy, eff_lw, eff_lh) = crop_image_to_window(
-                        im, scoped_win, monitor_bounds=monitor_bounds
-                    )
-                    matched_scope_name = str(scoped_win.get("class") or scoped_win.get("title") or scope_target)
+                if scoped_win is None:
+                    with self._lock:
+                        self._last_scope_missing = scope_target
+                    return None
+                with self._lock:
+                    self._last_scope_missing = None
+                im, (eff_ox, eff_oy, eff_lw, eff_lh) = crop_image_to_window(
+                    im, scoped_win, monitor_bounds=monitor_bounds
+                )
+                matched_scope_name = str(scoped_win.get("class") or scoped_win.get("title") or scope_target)
+            else:
+                with self._lock:
+                    self._last_scope_missing = None
 
             hi_res_im = im
             orig_w, orig_h = hi_res_im.size
-            if max(orig_w, orig_h) > max_dim:
+            if target_dims is not None:
+                cap_w = max(32, (int(target_dims[0]) // 32) * 32)
+                cap_h = max(32, (int(target_dims[1]) // 32) * 32)
+                scale = min(1.0, cap_w / float(max(1, orig_w)), cap_h / float(max(1, orig_h)))
+                new_w = max(32, min(cap_w, int(round((orig_w * scale) / 32.0)) * 32))
+                new_h = max(32, min(cap_h, int(round((orig_h * scale) / 32.0)) * 32))
+                im_scaled = hi_res_im.resize((new_w, new_h), Image.Resampling.BILINEAR) if (orig_w, orig_h) != (new_w, new_h) else hi_res_im
+            elif max(orig_w, orig_h) > max_dim:
                 scale = max_dim / float(max(orig_w, orig_h))
                 new_w = max(1, int(round(orig_w * scale)))
                 new_h = max(1, int(round(orig_h * scale)))
@@ -1151,7 +1206,7 @@ class LiveScreenStream:
         except Exception:
             return None
 
-        cpos = get_cursor_pos()
+        cpos = batch_snap["cursor_pos"] if (batch_snap is not None and batch_snap.get("cursor_pos") is not None) else get_cursor_pos()
         cnorm = (500, 500)
         if cpos and eff_lw > 0 and eff_lh > 0:
             cnorm = (
@@ -1261,6 +1316,7 @@ class LiveScreenStream:
                 "privacy_mask": self._privacy_mask,
                 "privacy_masked_count": self._last_privacy_masked,
                 "scope_window": self._scope_window,
+                "scope_missing": self._last_scope_missing,
                 "atspi_count": self._last_atspi_count,
                 "atspi_ms": self._last_atspi_ms,
                 "frame_guard": self._frame_guard.stats(),
