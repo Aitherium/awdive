@@ -1103,33 +1103,37 @@ class AwdiveHudWindow(Gtk.Window):
         # Cursor speed row
         cs_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         cs_row.append(Gtk.Label(label="Cursor:"))
+        self._cursor_btns: Dict[str, Gtk.Button] = {}
         for spd in ("smooth", "fast", "instant"):
             b = Gtk.Button(label=spd.capitalize())
             b.add_css_class("awdive-btn")
             b.connect("clicked", lambda _b, s=spd: self._set_opt("cursor_speed", s))
+            self._cursor_btns[spd] = b
             cs_row.append(b)
         box.append(cs_row)
 
         # Overlay color row (4-tier OS presets + custom auras)
         oc_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
         oc_row.append(Gtk.Label(label="Aura:"))
+        self._aura_btns: Dict[str, Gtk.Button] = {}
         for key in ("auto", "hearth", "aither", "uprize", "fairies", "amber", "rose", "violet"):
             b = Gtk.Button(label=key.capitalize())
             b.add_css_class("awdive-btn")
             b.connect("clicked", lambda _b, k=key: self._set_opt("overlay_color", k))
+            self._aura_btns[key] = b
             oc_row.append(b)
         box.append(oc_row)
 
         # Toggles
-        vf_chk = Gtk.CheckButton(label="Voice feedback (local TTS)")
-        vf_chk.set_active(bool(self._cfg.get("voice_feedback", True)))
-        vf_chk.connect("toggled", lambda w: self._set_opt("voice_feedback", w.get_active()))
-        box.append(vf_chk)
+        self._vf_chk = Gtk.CheckButton(label="Voice feedback (local TTS)")
+        self._vf_chk.set_active(bool(self._cfg.get("voice_feedback", True)))
+        self._vf_chk.connect("toggled", self._handle_voice_feedback_toggled)
+        box.append(self._vf_chk)
 
-        hr_chk = Gtk.CheckButton(label="Pause before high-impact actions")
-        hr_chk.set_active(bool(self._cfg.get("require_confirm_high_risk", True)))
-        hr_chk.connect("toggled", lambda w: self._set_opt("require_confirm_high_risk", w.get_active()))
-        box.append(hr_chk)
+        self._hr_chk = Gtk.CheckButton(label="Pause before high-impact actions")
+        self._hr_chk.set_active(bool(self._cfg.get("require_confirm_high_risk", True)))
+        self._hr_chk.connect("toggled", self._handle_confirm_high_risk_toggled)
+        box.append(self._hr_chk)
 
         self._privacy_chk = Gtk.CheckButton(label="Privacy Shield (mask secrets)")
         self._privacy_chk.set_active(bool(self._cfg.get("privacy_mask", True)))
@@ -1170,6 +1174,16 @@ class AwdiveHudWindow(Gtk.Window):
         box.append(clr_btn)
 
         return pop
+
+    def _handle_voice_feedback_toggled(self, widget: Gtk.CheckButton) -> None:
+        if self._syncing_ui:
+            return
+        self._set_opt("voice_feedback", bool(widget.get_active()))
+
+    def _handle_confirm_high_risk_toggled(self, widget: Gtk.CheckButton) -> None:
+        if self._syncing_ui:
+            return
+        self._set_opt("require_confirm_high_risk", bool(widget.get_active()))
 
     def _handle_context_pin_toggled(self, widget: Gtk.ToggleButton) -> None:
         if self._syncing_ui:
@@ -1270,8 +1284,23 @@ class AwdiveHudWindow(Gtk.Window):
 
         privacy_on = bool(self._cfg.get("privacy_mask", True))
         scope = str(self._cfg.get("scope_window") or "").strip()
+        pinned_win = str(self._cfg.get("context_pin_window") or "").strip()
+        cur_spd = str(self._cfg.get("cursor_speed") or "fast").strip().lower()
+        cur_aura = str(self._cfg.get("overlay_color") or "auto").strip().lower()
         self._syncing_ui = True
         try:
+            for spd, btn in getattr(self, "_cursor_btns", {}).items():
+                btn.remove_css_class("accent")
+                if spd == cur_spd:
+                    btn.add_css_class("accent")
+            for akey, btn in getattr(self, "_aura_btns", {}).items():
+                btn.remove_css_class("accent")
+                if akey == cur_aura:
+                    btn.add_css_class("accent")
+            if hasattr(self, "_vf_chk"):
+                self._vf_chk.set_active(bool(self._cfg.get("voice_feedback", True)))
+            if hasattr(self, "_hr_chk"):
+                self._hr_chk.set_active(bool(self._cfg.get("require_confirm_high_risk", True)))
             if hasattr(self, "_privacy_chk"):
                 self._privacy_chk.set_active(privacy_on)
             if hasattr(self, "_scope_btn"):
@@ -1282,8 +1311,25 @@ class AwdiveHudWindow(Gtk.Window):
                     self._scope_btn.add_css_class("accent")
                 else:
                     self._scope_btn.set_label("Scope to Active Window")
+            if hasattr(self, "_pin_btn"):
+                self._pin_btn.set_active(bool(pinned_win))
+                self._pin_btn.remove_css_class("accent")
+                if pinned_win:
+                    self._pin_btn.set_label(f"📌 Pinned: {pinned_win[:18]}")
+                    self._pin_btn.add_css_class("accent")
+                else:
+                    self._pin_btn.set_label("📌 Pin Context")
         finally:
             self._syncing_ui = False
+
+        if hasattr(self, "_stop_btn"):
+            running = bool(self._active or self._listening)
+            self._stop_btn.set_label("■ Stop" if running else "✕ Close")
+            self._stop_btn.set_tooltip_text(
+                "Stop awdive (or press Esc twice / move physical mouse)"
+                if running
+                else "Close HUD & clear on-screen annotations (Esc)"
+            )
 
         hint_parts: List[str] = []
         if mode == "background":
