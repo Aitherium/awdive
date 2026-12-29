@@ -792,17 +792,24 @@ class AwdiveDaemon:
     def _handle_scope_toggle_ui(self, enabled: bool) -> None:
         target = self._detect_active_window_scope() if enabled else ""
         self._handle_settings_change({"scope_window": target})
+        if enabled and not target and self.hud and hasattr(self.hud, "show_notice"):
+            self._ui_call(lambda: self.hud.show_notice("No active target window detected to scope"))
 
     def _handle_context_pin_ui(self, enabled: bool) -> None:
-        target = self._detect_active_window_scope() if enabled else ""
-        res = self._handle_context_pin({"window": target, "frozen": bool(enabled)})
-        if enabled and target:
-            self._handle_settings_change({"scope_window": target})
-        elif not enabled:
-            self._handle_settings_change({"scope_window": ""})
+        if enabled:
+            target = self._detect_active_window_scope()
+            if not target:
+                self._handle_settings_change({"context_pin_window": ""})
+                if self.hud and hasattr(self.hud, "show_notice"):
+                    self._ui_call(lambda: self.hud.show_notice("No active target window detected to pin"))
+                return
+            self._handle_context_pin({"window": target, "frozen": True})
+            if self.hud and hasattr(self.hud, "show_notice"):
+                self._ui_call(lambda: self.hud.show_notice(f"Pinned context: {target}"))
+            return
+        self._handle_context_pin({"clear": True})
         if self.hud and hasattr(self.hud, "show_notice"):
-            self._ui_call(lambda: self.hud.show_notice(f"Pinned context: {target}" if target else "Context pin cleared"))
-        return None if res else None
+            self._ui_call(lambda: self.hud.show_notice("Context pin cleared"))
 
     def _handle_context_reset_ui(self) -> None:
         self._handle_context_reset({"clear_pins": True})
@@ -886,7 +893,7 @@ class AwdiveDaemon:
         pins = cm.pin(updates)
         if "window" in updates or updates.get("clear"):
             new_win = str(pins.get("window") or "")
-            self._handle_settings_change({"scope_window": new_win})
+            self._handle_settings_change({"scope_window": new_win, "context_pin_window": new_win})
         return {"ok": True, "action": "context_pin", "pins": pins}
 
     def _handle_context_reset(self, cmd: Dict[str, Any]) -> Dict[str, Any]:
@@ -901,7 +908,7 @@ class AwdiveDaemon:
                 pass
         res = cm.reset(clear_pins=clear_pins, clear_ledger=clear_ledger)
         if clear_pins:
-            self._handle_settings_change({"scope_window": ""})
+            self._handle_settings_change({"scope_window": "", "context_pin_window": ""})
         return {"action": "context_reset", **res}
 
     def _handle_ledger(self, cmd: Dict[str, Any]) -> Dict[str, Any]:
@@ -954,6 +961,8 @@ class AwdiveDaemon:
         if "scope_window" in clean_updates:
             raw_sc = clean_updates["scope_window"]
             clean_updates["scope_window"] = "" if raw_sc is None else str(raw_sc).strip()
+        if "mode" in clean_updates and str(clean_updates["mode"] or "").strip().lower() != "drive":
+            self._reset_drive_submap()
 
         self.cfg = save_config({**self.cfg, **clean_updates})
         self.cfg.setdefault("privacy_mask", True)
@@ -1884,6 +1893,25 @@ class AwdiveDaemon:
                 "submap_reset": True,
                 "annotations_cleared": cleared,
             }
+
+        if action == "resume":
+            self._handle_resume()
+            return {"ok": True, "action": "resume"}
+
+        if action == "pause":
+            eng = getattr(self, "engine", None)
+            pause_fn = getattr(eng, "pause_for_takeover", None) if eng is not None else None
+            if callable(pause_fn):
+                pause_fn(str(cmd.get("reason") or "Paused by user"))
+            else:
+                self._handle_stop(reason=str(cmd.get("reason") or "Paused by user"))
+            self._reset_drive_submap()
+            return {"ok": True, "action": "pause", "submap_reset": True}
+
+        if action == "confirm":
+            approved = _parse_bool(cmd.get("approved"), False)
+            self._handle_confirm(approved)
+            return {"ok": True, "action": "confirm", "approved": approved}
 
         if action in ("voice_stop", "voice-stop"):
             self._stop_mic_and_reset_ui(reset_status=True)
