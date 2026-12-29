@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 import threading
 import time
 from pathlib import Path
@@ -10,6 +11,13 @@ from typing import Any, Dict, List
 from unittest import mock
 
 import pytest
+
+_TESTS_DIR = str(Path(__file__).resolve().parent)
+if _TESTS_DIR not in sys.path:
+    sys.path.insert(0, _TESTS_DIR)
+from _pkg_isolation import ensure_worktree_pkg  # noqa: E402
+
+ensure_worktree_pkg()
 
 from awdive import instant_grammar, safety_gate, voice_io
 

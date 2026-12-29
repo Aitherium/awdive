@@ -964,6 +964,9 @@ class AwdiveHudWindow(Gtk.Window):
         self._active = False
         self._listening = False
         self._syncing_ui = False
+        self._context_pins: Dict[str, Any] = {}
+        self._ledger_count: int = 0
+        self._os_tier: str = str(theme.get("ui_shell") or "aitheros")
 
         self.set_decorated(False)
         self.set_resizable(False)
@@ -1116,8 +1119,18 @@ class AwdiveHudWindow(Gtk.Window):
         oc_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
         oc_row.append(Gtk.Label(label="Aura:"))
         self._aura_btns: Dict[str, Gtk.Button] = {}
+        aura_labels = {
+            "auto": "Auto",
+            "hearth": "HomeOS",
+            "aither": "AitherOS",
+            "uprize": "UprizeOS",
+            "fairies": "FAIRIES",
+            "amber": "Amber",
+            "rose": "Rose",
+            "violet": "Violet",
+        }
         for key in ("auto", "hearth", "aither", "uprize", "fairies", "amber", "rose", "violet"):
-            b = Gtk.Button(label=key.capitalize())
+            b = Gtk.Button(label=aura_labels.get(key, key.capitalize()))
             b.add_css_class("awdive-btn")
             b.connect("clicked", lambda _b, k=key: self._set_opt("overlay_color", k))
             self._aura_btns[key] = b
@@ -1284,7 +1297,10 @@ class AwdiveHudWindow(Gtk.Window):
 
         privacy_on = bool(self._cfg.get("privacy_mask", True))
         scope = str(self._cfg.get("scope_window") or "").strip()
-        pinned_win = str(self._cfg.get("context_pin_window") or "").strip()
+        pins = self._context_pins if isinstance(getattr(self, "_context_pins", None), dict) else {}
+        pin_win = str(pins.get("window") or self._cfg.get("context_pin_window") or "").strip()
+        pin_frozen = bool(pins.get("frozen", False))
+        pinned_active = bool(pin_frozen or pin_win or pins.get("notes") or pins.get("files"))
         cur_spd = str(self._cfg.get("cursor_speed") or "fast").strip().lower()
         cur_aura = str(self._cfg.get("overlay_color") or "auto").strip().lower()
         self._syncing_ui = True
@@ -1312,10 +1328,11 @@ class AwdiveHudWindow(Gtk.Window):
                 else:
                     self._scope_btn.set_label("Scope to Active Window")
             if hasattr(self, "_pin_btn"):
-                self._pin_btn.set_active(bool(pinned_win))
+                self._pin_btn.set_active(pinned_active)
                 self._pin_btn.remove_css_class("accent")
-                if pinned_win:
-                    self._pin_btn.set_label(f"📌 Pinned: {pinned_win[:18]}")
+                if pinned_active:
+                    lbl_win = pin_win[:18] if pin_win else "Active"
+                    self._pin_btn.set_label(f"📌 Pinned: {lbl_win}")
                     self._pin_btn.add_css_class("accent")
                 else:
                     self._pin_btn.set_label("📌 Pin Context")
@@ -1325,17 +1342,33 @@ class AwdiveHudWindow(Gtk.Window):
         if hasattr(self, "_stop_btn"):
             running = bool(self._active or self._listening)
             self._stop_btn.set_label("■ Stop" if running else "✕ Close")
-            self._stop_btn.set_tooltip_text(
-                "Stop awdive (or press Esc twice / move physical mouse)"
-                if running
-                else "Close HUD & clear on-screen annotations (Esc)"
-            )
+            if hasattr(self._stop_btn, "set_tooltip_text"):
+                self._stop_btn.set_tooltip_text(
+                    "Stop awdive (or press Esc twice / move physical mouse)"
+                    if running
+                    else "Close HUD & clear on-screen annotations (Esc)"
+                )
 
-        hint_parts: List[str] = []
+        os_tier_disp = str(getattr(self, "_os_tier", "") or self._theme.get("ui_shell") or "aitheros").strip().lower()
+        if os_tier_disp in ("hearth", "homeos"):
+            os_tier_disp = "HomeOS"
+        elif os_tier_disp == "uprizeos":
+            os_tier_disp = "UprizeOS"
+        elif os_tier_disp == "fairies":
+            os_tier_disp = "FAIRIES"
+        else:
+            os_tier_disp = "AitherOS"
+
+        hint_parts: List[str] = [f"OS: {os_tier_disp}"]
         if mode == "background":
             hint_parts.append("Background (pointer-free AT-SPI)")
+        if pinned_active:
+            hint_parts.append(f"📌 Pinned: {pin_win[:16] or 'frozen'}")
         if scope:
             hint_parts.append(f"Scope: {scope[:18]}")
+        ledger_cnt = int(getattr(self, "_ledger_count", 0) or 0)
+        if ledger_cnt > 0:
+            hint_parts.append(f"↩ {ledger_cnt} step{'s' if ledger_cnt != 1 else ''}")
         if not privacy_on:
             hint_parts.append("Privacy Shield OFF")
         hint_parts.append("Move mouse = takeover · Esc×2 = abort · Ctrl+Space = toggle")
@@ -1343,6 +1376,7 @@ class AwdiveHudWindow(Gtk.Window):
 
     def apply_theme(self, theme: Dict[str, Any], cfg: Dict[str, Any]) -> None:
         self._theme = theme
+        self._os_tier = str(theme.get("ui_shell") or self._os_tier or "aitheros")
         self._cfg = dict(cfg)
         self._cfg.setdefault("privacy_mask", True)
         self._cfg.setdefault("scope_window", "")
@@ -1376,6 +1410,22 @@ class AwdiveHudWindow(Gtk.Window):
 
         self._resume_btn.set_visible(paused)
         self._stop_btn.set_label("■ Stop" if (self._active or self._listening) else "✕ Close")
+        refresh_needed = False
+        if isinstance(st.get("context_pins"), dict) and st["context_pins"] != getattr(self, "_context_pins", None):
+            self._context_pins = dict(st["context_pins"])
+            refresh_needed = True
+        if "ledger_count" in st:
+            new_lc = int(st.get("ledger_count") or 0)
+            if new_lc != getattr(self, "_ledger_count", 0):
+                self._ledger_count = new_lc
+                refresh_needed = True
+        if st.get("os_tier"):
+            new_tier = str(st["os_tier"])
+            if new_tier != getattr(self, "_os_tier", ""):
+                self._os_tier = new_tier
+                refresh_needed = True
+        if refresh_needed and hasattr(self, "_hint_lbl"):
+            self._refresh_labels()
         lat = st.get("last_latency_ms") or 0
         model = st.get("vision_model") or ""
         suffix = f"  [{model} · {int(lat)}ms]" if lat and model else (f"  [{model}]" if model else "")

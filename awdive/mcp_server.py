@@ -5,7 +5,7 @@ Supports both:
   - Streamable HTTP transport (`serve_http`) on loopback with constant-time Bearer auth
     via `AWDIVE_MCP_TOKEN` (>=32 printable ASCII characters, no spaces).
 
-All 6 exposed tools route through the live awdive daemon (Unix socket with HTTP :9452
+All 7 exposed tools route through the live awdive daemon (Unix socket with HTTP :9452
 fallback) so every action passes through the same safety gate and mode controls.
 
 MIT License Attribution:
@@ -73,6 +73,11 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
                     "maximum": 200,
                     "default": 50,
                 },
+                "include_context": {
+                    "type": "boolean",
+                    "description": "Include bounded aither.context.v1 summary (default true).",
+                    "default": True,
+                },
             },
             "additionalProperties": False,
         },
@@ -102,6 +107,10 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
                     "description": "Run inside an isolated off-screen Wayland sandbox.",
                     "default": False,
                 },
+                "context": {
+                    "type": "object",
+                    "description": "Optional bounded aither.context.v1 context payload.",
+                },
             },
             "required": ["goal"],
             "additionalProperties": False,
@@ -120,6 +129,10 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
                     "type": "string",
                     "description": "Question or UI target to highlight on screen.",
                     "minLength": 1,
+                },
+                "context": {
+                    "type": "object",
+                    "description": "Optional bounded aither.context.v1 context payload.",
                 },
             },
             "required": ["goal"],
@@ -183,6 +196,10 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
                     "description": "Evaluate grammar and safety gate without injecting input.",
                     "default": False,
                 },
+                "context": {
+                    "type": "object",
+                    "description": "Optional bounded aither.context.v1 context payload.",
+                },
             },
             "required": ["command"],
             "additionalProperties": False,
@@ -202,6 +219,39 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
                     "description": "Also clear on-screen overlay shapes after stopping.",
                     "default": False,
                 },
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "awdive_context",
+        "description": (
+            "Manage bounded computer-use ContextEnvelope v1 (`aither.context.v1`): "
+            "get envelope, pin/freeze focus, reset session context, inspect ActionLedger, or rollback latest action."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "op": {
+                    "type": "string",
+                    "enum": ["get", "pin", "reset", "ledger", "rollback"],
+                    "description": "Context operation: get, pin, reset, ledger, or rollback.",
+                    "default": "get",
+                },
+                "fresh": {"type": "boolean", "default": False},
+                "goal": {"type": "string"},
+                "max_tokens": {"type": "integer", "minimum": 180, "maximum": 4000},
+                "window": {"type": "string"},
+                "note": {"type": "string"},
+                "notes": {"type": "array", "items": {"type": "string"}},
+                "file": {"type": "string"},
+                "files": {"type": "array", "items": {"type": "string"}},
+                "frozen": {"type": "boolean"},
+                "clear": {"type": "boolean"},
+                "active": {"type": "boolean"},
+                "clear_pins": {"type": "boolean"},
+                "clear_ledger": {"type": "boolean"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 64},
             },
             "additionalProperties": False,
         },
@@ -286,17 +336,36 @@ class DaemonBridge:
 
     def _call_http(self, action: str, payload: Dict[str, Any]) -> Dict[str, Any]:
         base = f"http://{self.http_host}:{self.http_port}"
-        if action in ("observe", "status", "health", "telemetry"):
+        http_get_routes = {
+            "observe": "/observe",
+            "status": "/status",
+            "health": "/health",
+            "telemetry": "/telemetry",
+            "context": "/context",
+            "ledger": "/ledger",
+            "usage": "/usage",
+            "quotas": "/quotas",
+            "os_control_state": "/os-control/state",
+            "swarm_status": "/swarm/status",
+        }
+        http_post_routes = {
+            "context_pin": "/context/pin",
+            "context_reset": "/context/reset",
+            "os_control": "/os-control",
+            "swarm_triage": "/swarm/triage",
+        }
+        if action in http_get_routes:
             qs_items = {
                 k: ("1" if v is True else "0" if v is False else str(v))
                 for k, v in payload.items()
                 if k != "action" and v is not None
             }
             qs = urllib.parse.urlencode(qs_items)
-            url = f"{base}/{action}" + (f"?{qs}" if qs else "")
+            url = f"{base}{http_get_routes[action]}" + (f"?{qs}" if qs else "")
             req = urllib.request.Request(url, method="GET")
         else:
-            url = f"{base}/{action}"
+            path_part = http_post_routes.get(action, f"/{action}")
+            url = f"{base}{path_part}"
             body = json.dumps(payload).encode("utf-8")
             req = urllib.request.Request(
                 url,
@@ -368,6 +437,7 @@ class AwdiveMCPServer:
         if name == "awdive_observe":
             include_image = bool(args.get("include_image", True))
             fresh = bool(args.get("fresh", False))
+            include_context = bool(args.get("include_context", True))
             max_elements = args.get("max_elements", 50)
             try:
                 max_el = max(0, min(200, int(max_elements)))
@@ -379,6 +449,7 @@ class AwdiveMCPServer:
                     include_image=include_image,
                     fresh=fresh,
                     max_elements=max_el,
+                    include_context=include_context,
                 )
             )
             if not data.get("ok", True):
@@ -423,12 +494,14 @@ class AwdiveMCPServer:
                 }
             sandbox = bool(args.get("sandbox", False))
             dry_run = mode == "dry-run"
+            ext_ctx = args.get("context") if isinstance(args.get("context"), dict) else None
             res = self._call_bridge(
                 "run",
                 goal=goal,
                 mode=mode,
                 sandbox=sandbox,
                 dry_run=dry_run if dry_run else None,
+                context=ext_ctx,
             )
             return {"content": [_json_text_content(res)], "isError": not bool(res.get("ok", False))}
 
@@ -439,7 +512,8 @@ class AwdiveMCPServer:
                     "content": [_json_text_content({"ok": False, "error": "goal is required"})],
                     "isError": True,
                 }
-            res = self._call_bridge("guide", goal=goal)
+            ext_ctx = args.get("context") if isinstance(args.get("context"), dict) else None
+            res = self._call_bridge("guide", goal=goal, context=ext_ctx)
             return {"content": [_json_text_content(res)], "isError": not bool(res.get("ok", False))}
 
         if name == "awdive_annotate":
@@ -460,7 +534,13 @@ class AwdiveMCPServer:
                     "isError": True,
                 }
             dry_run = bool(args.get("dry_run", False))
-            res = self._call_bridge("instant", command=command, dry_run=dry_run if dry_run else None)
+            ext_ctx = args.get("context") if isinstance(args.get("context"), dict) else None
+            res = self._call_bridge(
+                "instant",
+                command=command,
+                dry_run=dry_run if dry_run else None,
+                context=ext_ctx,
+            )
             is_err = not bool(res.get("ok", False)) or str(res.get("decision") or res.get("verdict") or "").lower() == "deny"
             return {"content": [_json_text_content(res)], "isError": is_err}
 
@@ -470,6 +550,24 @@ class AwdiveMCPServer:
             if clear_annotations and res.get("ok") and not res.get("annotations_cleared"):
                 clr = self._call_bridge("clear")
                 res = {**res, "annotations_cleared": bool(clr.get("ok", False))}
+            return {"content": [_json_text_content(res)], "isError": not bool(res.get("ok", False))}
+
+        if name == "awdive_context":
+            op = str(args.get("op") or "get").strip().lower()
+            op_map = {
+                "get": "context",
+                "pin": "context_pin",
+                "reset": "context_reset",
+                "ledger": "ledger",
+                "rollback": "rollback",
+            }
+            if op not in op_map:
+                return {
+                    "content": [_json_text_content({"ok": False, "error": f"invalid context op '{op}'"})],
+                    "isError": True,
+                }
+            call_params = {k: v for k, v in args.items() if k != "op" and v is not None}
+            res = self._call_bridge(op_map[op], **call_params)
             return {"content": [_json_text_content(res)], "isError": not bool(res.get("ok", False))}
 
         raise KeyError(f"Unknown tool: {name}")

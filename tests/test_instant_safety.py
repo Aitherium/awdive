@@ -9,18 +9,12 @@ import time
 import unittest
 from pathlib import Path
 
-_LIVE_LIB = Path.home() / ".local" / "lib"
-_LIVE_PKG = _LIVE_LIB / "awdive"
-_REPO_ROOT = Path(__file__).resolve().parents[1]
-if _LIVE_PKG.is_dir() and (_LIVE_PKG / "instant_grammar.py").is_file():
-    if str(_LIVE_LIB) not in sys.path:
-        sys.path.insert(0, str(_LIVE_LIB))
-    import awdive as _awdive_pkg
+_TESTS_DIR = str(Path(__file__).resolve().parent)
+if _TESTS_DIR not in sys.path:
+    sys.path.insert(0, _TESTS_DIR)
+from _pkg_isolation import REPO_ROOT as _REPO_ROOT, ensure_worktree_pkg  # noqa: E402
 
-    if str(_LIVE_PKG) not in _awdive_pkg.__path__:
-        _awdive_pkg.__path__.insert(0, str(_LIVE_PKG))
-elif str(_REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(_REPO_ROOT))
+ensure_worktree_pkg("awdive/instant_grammar.py")
 
 from awdive import instant_grammar, safety_gate
 from awdive.instant_grammar import (

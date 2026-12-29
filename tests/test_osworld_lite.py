@@ -12,26 +12,15 @@ import unittest
 from pathlib import Path
 from typing import Any
 
-_LOCAL_LIB = (Path.home() / ".local" / "lib").resolve()
-_REPO_ROOT = Path(__file__).resolve().parents[1]
+_TESTS_DIR = str(Path(__file__).resolve().parent)
+if _TESTS_DIR not in sys.path:
+    sys.path.insert(0, _TESTS_DIR)
+
+from _pkg_isolation import LOCAL_LIB as _LOCAL_LIB, REPO_ROOT as _REPO_ROOT, ensure_worktree_pkg  # noqa: E402
 
 
 def _ensure_live_pkg() -> None:
-    lib_str = str(_LOCAL_LIB)
-    if (_LOCAL_LIB / "awdive" / "dom_bridge.py").exists():
-        if lib_str in sys.path:
-            sys.path.remove(lib_str)
-        sys.path.insert(0, lib_str)
-        for mod_name in list(sys.modules):
-            if mod_name == "awdive" or mod_name.startswith("awdive."):
-                mod = sys.modules.get(mod_name)
-                mod_file = getattr(mod, "__file__", None) or ""
-                try:
-                    resolved = str(Path(mod_file).resolve()) if mod_file else ""
-                except OSError:
-                    resolved = ""
-                if not resolved.startswith(lib_str + "/"):
-                    sys.modules.pop(mod_name, None)
+    ensure_worktree_pkg("awdive/dom_bridge.py")
 
 
 _ensure_live_pkg()
@@ -103,7 +92,9 @@ class TestOSWorldLiteSuite(unittest.TestCase):
     def test_cli_offline_subprocess_writes_valid_json_and_md(self) -> None:
         script = _REPO_ROOT / "bench" / "osworld_lite.py"
         env = dict(os.environ)
-        if (_LOCAL_LIB / "awdive").is_dir():
+        if (_REPO_ROOT / "awdive").is_dir():
+            env["PYTHONPATH"] = str(_REPO_ROOT)
+        elif (_LOCAL_LIB / "awdive").is_dir():
             env["PYTHONPATH"] = str(_LOCAL_LIB)
 
         with tempfile.TemporaryDirectory() as td:

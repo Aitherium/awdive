@@ -39,12 +39,15 @@ from unittest import mock
 import numpy as np
 from PIL import Image, ImageDraw
 
-# Ensure user-local awdive package is importable without hardcoded paths
+# Ensure repo/worktree package wins over user-local fallback without hardcoded paths
+_REPO_ROOT = Path(__file__).resolve().parents[1]
 _LOCAL_LIB = (Path.home() / ".local" / "lib").resolve()
-if (_LOCAL_LIB / "awdive").is_dir():
-    _lib_str = str(_LOCAL_LIB)
-    if _lib_str not in sys.path:
-        sys.path.insert(0, _lib_str)
+_PKG_DIR = _REPO_ROOT if (_REPO_ROOT / "awdive").is_dir() else (_LOCAL_LIB if (_LOCAL_LIB / "awdive").is_dir() else None)
+if _PKG_DIR is not None:
+    _pkg_str = str(_PKG_DIR)
+    while _pkg_str in sys.path:
+        sys.path.remove(_pkg_str)
+    sys.path.insert(0, _pkg_str)
 
 from awdive import __version__ as AWDIVE_VERSION
 from awdive.agent_engine import (

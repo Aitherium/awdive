@@ -39,7 +39,15 @@ from .config import (
     load_os_theme,
     save_config,
 )
-from .context_manager import ContextManager, normalize_tier
+from . import model_router, os_control
+from .context_manager import (
+    ContextManager,
+    TIER_CONTEXT_POLICIES,
+    detect_secret_text,
+    is_sensitive_window_meta,
+    normalize_tier,
+    scrub_inline_secrets,
+)
 from .omnivision_neurons import OmniVisionNeuronBridge
 from .sandbox_dive import SandboxManager
 from .screen_stream import ScreenFrame
@@ -120,6 +128,7 @@ def _evaluate_action_safety(
     *,
     target_element: Optional[Dict[str, Any]] = None,
     confirmations_enabled: bool = True,
+    os_tier: Optional[str] = None,
 ) -> Dict[str, str]:
     """Route an action through awdive.safety_gate (falling back cleanly if unavailable)."""
     sg = _load_optional_awdive_module("safety_gate")
@@ -130,12 +139,27 @@ def _evaluate_action_safety(
                 act,
                 target_element=target_element,
                 confirmations_enabled=confirmations_enabled,
+                os_tier=os_tier,
             )
             return {
                 "decision": str(getattr(verdict, "decision", "allow") or "allow").lower(),
                 "reason": str(getattr(verdict, "reason", "") or ""),
                 "rule": str(getattr(verdict, "rule", "") or ""),
             }
+        except TypeError:
+            try:
+                verdict = eval_fn(
+                    act,
+                    target_element=target_element,
+                    confirmations_enabled=confirmations_enabled,
+                )
+                return {
+                    "decision": str(getattr(verdict, "decision", "allow") or "allow").lower(),
+                    "reason": str(getattr(verdict, "reason", "") or ""),
+                    "rule": str(getattr(verdict, "rule", "") or ""),
+                }
+            except Exception:
+                pass
         except Exception:
             pass
 
@@ -267,6 +291,7 @@ class AwdiveDaemon:
         self.hud: Optional[AwdiveHudWindow] = None
         self._http_server: Optional[ThreadingHTTPServer] = None
         self._sock_server: Optional[socket.socket] = None
+        self._pending_os_confirm: Optional[Dict[str, Any]] = None
         self._stop = threading.Event()
 
     def _get_bridge(self) -> OmniVisionNeuronBridge:
@@ -398,8 +423,11 @@ class AwdiveDaemon:
 
     @property
     def submap_active(self) -> bool:
-        with self._submap_lock:
-            return self._submap_active
+        lock = getattr(self, "_submap_lock", None)
+        if lock is not None:
+            with lock:
+                return bool(getattr(self, "_submap_active", False))
+        return bool(getattr(self, "_submap_active", False))
 
     def _enter_drive_submap(self) -> bool:
         with self._submap_lock:
@@ -748,6 +776,12 @@ class AwdiveDaemon:
                 self._reset_listening_status_if_stale(force=False)
         return False
 
+    def _resolve_os_tier(self) -> str:
+        theme = getattr(self, "theme", None)
+        if isinstance(theme, dict) and theme.get("ui_shell"):
+            return model_router.normalize_os_tier(theme.get("ui_shell"))
+        return model_router.read_os_tier()
+
     def _on_voice_transcript(self, txt: str, *, gen: Optional[int] = None) -> bool:
         if gen is not None and gen != getattr(self, "_mic_session_gen", gen):
             return False
@@ -758,6 +792,63 @@ class AwdiveDaemon:
         bridge = self._maybe_bridge()
         if bridge is not None and txt:
             bridge.emit_neuron_pulse_async("voice", "fairy_voice", 0.9, f"Voice command: {txt[:90]}")
+
+        # Voice confirmation response when an OS control or engine action is awaiting confirm
+        pending_os = getattr(self, "_pending_os_confirm", None)
+        pending_eng = getattr(getattr(self, "engine", None), "_pending_confirm", None)
+        if pending_os is not None or pending_eng is not None:
+            norm = re.sub(r"[^a-z0-9\s]", "", str(txt or "").strip().lower()).strip()
+            if norm in ("confirm", "approve", "allow", "allow now", "yes", "yes confirm", "do it", "proceed"):
+                self._handle_confirm(True)
+                return False
+            if norm in ("cancel", "deny", "no", "abort", "stop", "never mind", "dont"):
+                self._handle_confirm(False)
+                return False
+
+        # Deterministic Voice-First OS Control split BEFORE VLM task execution
+        os_act = os_control.parse_os_control(txt)
+        if os_act is not None:
+            tier = self._resolve_os_tier()
+            res = os_control.execute_os_control(
+                os_act,
+                engine=getattr(self, "engine", None),
+                daemon=self,
+                os_tier=tier,
+            )
+            if res.get("needs_confirmation"):
+                pending = {
+                    "action": dict(os_act),
+                    "os_tier": tier,
+                    "reason": str(res.get("reason") or res.get("spoken_reply") or "Confirmation required"),
+                    "control_id": str(res.get("control_id") or ""),
+                }
+                self._pending_os_confirm = pending
+                if self.hud and callable(getattr(self.hud, "set_confirmation", None)):
+                    self._ui_call(
+                        lambda p=pending: self.hud.set_confirmation(
+                            {"reason": p["reason"], "action": p["action"], "os_control": True}
+                        )
+                    )
+            spoken = str(res.get("spoken_reply") or res.get("control_id") or txt)
+            if self.hud and hasattr(self.hud, "_status_lbl"):
+                self.hud._status_lbl.set_text(spoken[:70])
+            if bridge is not None:
+                pillar = "executive" if res.get("ok") else "safety"
+                neuron = "aither" if res.get("ok") else "decision_gate"
+                bridge.emit_neuron_pulse_async(pillar, neuron, 0.85, f"OS control: {spoken[:90]}")
+            speak_fn = getattr(getattr(self, "voice", None), "speak", None)
+            if callable(speak_fn) and spoken:
+                try:
+                    speak_fn(spoken, enabled=bool(getattr(self, "cfg", {}).get("voice_feedback", True)))
+                except TypeError:
+                    try:
+                        speak_fn(spoken)
+                    except Exception:
+                        pass
+                except Exception:
+                    pass
+            return False
+
         self.engine.start_task(txt)
         return False
 
@@ -780,7 +871,39 @@ class AwdiveDaemon:
         self.engine.resume_after_takeover()
 
     def _handle_confirm(self, approved: bool) -> None:
-        self.engine.resolve_confirmation(approved)
+        pending = getattr(self, "_pending_os_confirm", None)
+        if isinstance(pending, dict):
+            self._pending_os_confirm = None
+            if self.hud and callable(getattr(self.hud, "set_confirmation", None)):
+                self._ui_call(lambda: self.hud.set_confirmation(None))
+            if not approved:
+                spoken = f"Cancelled {pending.get('control_id') or 'OS command'}."
+            else:
+                res = os_control.execute_os_control(
+                    pending["action"],
+                    engine=getattr(self, "engine", None),
+                    daemon=self,
+                    os_tier=pending.get("os_tier"),
+                    confirmations_enabled=False,
+                )
+                spoken = str(res.get("spoken_reply") or res.get("control_id") or "OS control applied.")
+            if self.hud and hasattr(self.hud, "_status_lbl"):
+                self._ui_call(lambda s=spoken: self.hud._status_lbl.set_text(s[:70]))
+            speak_fn = getattr(getattr(self, "voice", None), "speak", None)
+            if callable(speak_fn) and spoken:
+                try:
+                    speak_fn(spoken, enabled=bool(getattr(self, "cfg", {}).get("voice_feedback", True)))
+                except TypeError:
+                    try:
+                        speak_fn(spoken)
+                    except Exception:
+                        pass
+                except Exception:
+                    pass
+            return
+        eng = getattr(self, "engine", None)
+        if eng is not None and callable(getattr(eng, "resolve_confirmation", None)):
+            eng.resolve_confirmation(approved)
 
     def _get_context_mgr(self) -> ContextManager:
         cm = getattr(self, "context_mgr", None)
@@ -1145,6 +1268,7 @@ class AwdiveDaemon:
             mode=cmd.get("mode"),
             session_id=cmd.get("session_id"),
             timeout_s=cmd.get("timeout_s"),
+            triage=_parse_bool(cmd.get("triage"), False),
         )
         if res.get("ok"):
             backend = str(res.get("backend") or route)
@@ -1263,6 +1387,27 @@ class AwdiveDaemon:
         else:
             table = _fallback_format_replay_table(records)
 
+        totals_ms: List[float] = []
+        models_used: List[str] = []
+        for r in records:
+            c = r.get("clocks") if isinstance(r.get("clocks"), dict) else {}
+            tv = c.get("total")
+            if isinstance(tv, (int, float)) and not isinstance(tv, bool):
+                totals_ms.append(float(tv))
+            ex = r.get("extra") if isinstance(r.get("extra"), dict) else {}
+            mr = ex.get("model_route") if isinstance(ex.get("model_route"), dict) else {}
+            mname = str(mr.get("selected_model") or ex.get("model") or "").strip()
+            if mname and mname not in models_used:
+                models_used.append(mname)
+        totals_sorted = sorted(totals_ms)
+        median_total_ms = (
+            round(totals_sorted[len(totals_sorted) // 2], 1) if totals_sorted else None
+        )
+        avg_total_ms = round(sum(totals_sorted) / len(totals_sorted), 1) if totals_sorted else None
+        eng = getattr(self, "engine", None)
+        get_usage = getattr(eng, "get_usage_summary", None) if eng is not None else None
+        usage_summary = get_usage() if callable(get_usage) else {}
+
         return {
             "ok": True,
             "action": "telemetry",
@@ -1270,6 +1415,13 @@ class AwdiveDaemon:
             "count": len(records),
             "records": records,
             "table": table,
+            "summary": {
+                "action_count": len(records),
+                "median_total_ms": median_total_ms,
+                "avg_total_ms": avg_total_ms,
+                "models_used": models_used,
+            },
+            "usage": usage_summary,
         }
 
     def _build_lightweight_frame(self) -> ScreenFrame:
@@ -1312,8 +1464,14 @@ class AwdiveDaemon:
             return {"ok": False, "action": "instant", "error": "command required"}
 
         dry_run = _parse_bool(cmd.get("dry_run"), False)
+        cm = self._get_context_mgr()
         if isinstance(cmd.get("context"), dict):
-            self._get_context_mgr().merge_external_context(cmd["context"])
+            cm.merge_external_context(cmd["context"])
+        try:
+            cm.set_active_verb("instant")
+        except Exception:
+            pass
+        os_tier = self._resolve_os_tier()
         confirmations_enabled = bool(getattr(self, "cfg", {}).get("require_confirm_high_risk", True))
         active_app = str(cmd.get("active_app") or "").strip()
         if not active_app:
@@ -1414,7 +1572,11 @@ class AwdiveDaemon:
         for act in actions:
             if not isinstance(act, dict):
                 continue
-            verdict = _evaluate_action_safety(act, confirmations_enabled=confirmations_enabled)
+            verdict = _evaluate_action_safety(
+                act,
+                confirmations_enabled=confirmations_enabled,
+                os_tier=os_tier,
+            )
             dec = verdict["decision"]
             if dec == "deny":
                 bridge = self._maybe_bridge()
@@ -1467,9 +1629,42 @@ class AwdiveDaemon:
             }
 
         results: List[str] = []
+        os_receipts: List[Dict[str, Any]] = []
         eng = getattr(self, "engine", None)
         exec_fn = getattr(eng, "_exec_action", None) if eng is not None else None
-        if callable(exec_fn):
+        pre_ledger_count = len(cm.ledger.recent(64))
+        has_os_control = any(
+            isinstance(a, dict) and str(a.get("type") or "").strip().lower() == "os_control"
+            for a in actions
+        )
+        if has_os_control:
+            for act in actions:
+                if not isinstance(act, dict):
+                    continue
+                if str(act.get("type") or "").strip().lower() == "os_control":
+                    l_idx = cm.ledger.record_pre(act, run_id=0, step=0)
+                    os_res = os_control.execute_os_control(
+                        act,
+                        engine=eng,
+                        daemon=self,
+                        os_tier=os_tier,
+                        confirmations_enabled=False,
+                    )
+                    cm.ledger.finalize_post(
+                        l_idx,
+                        status="ok" if os_res.get("ok") else "error",
+                        summary=str(os_res.get("spoken_reply") or os_res.get("control_id") or "")[:120],
+                    )
+                    os_receipts.append(os_res)
+                    results.append(str(os_res.get("spoken_reply") or os_res.get("control_id") or ""))
+                elif callable(exec_fn):
+                    frame = self._build_lightweight_frame()
+                    res_tuple = exec_fn(act, frame)
+                    desc = res_tuple[0] if isinstance(res_tuple, tuple) else str(res_tuple)
+                    results.append(str(desc))
+                else:
+                    results.append(summary)
+        elif callable(exec_fn):
             frame = self._build_lightweight_frame()
             for act in actions:
                 if not isinstance(act, dict):
@@ -1495,6 +1690,13 @@ class AwdiveDaemon:
         else:
             results = [summary]
 
+        # Ensure instant commands executed via stub/external engine still appear in ContextManager ledger
+        if not has_os_control and len(cm.ledger.recent(64)) == pre_ledger_count:
+            for act in actions:
+                if isinstance(act, dict):
+                    l_idx = cm.ledger.record_pre(act, run_id=0, step=0)
+                    cm.ledger.finalize_post(l_idx, status="ok", summary=summary[:120])
+
         if bool(getattr(match, "is_scroll", False)):
             try:
                 self._last_instant_scroll = (time.monotonic(), float(getattr(match, "scroll_dy", 0.0)))
@@ -1505,8 +1707,8 @@ class AwdiveDaemon:
         if bridge is not None:
             bridge.emit_neuron_pulse_async("motor", "skill_adapter", 0.75, f"Instant: {summary[:90]}")
 
-        return {
-            "ok": True,
+        resp_doc: Dict[str, Any] = {
+            "ok": True if not os_receipts else all(bool(r.get("ok")) for r in os_receipts),
             "action": "instant",
             "command": command,
             "matched": True,
@@ -1518,6 +1720,16 @@ class AwdiveDaemon:
             "results": results,
             "latency_ms": round((time.monotonic() - t0) * 1000.0, 2),
         }
+        if os_receipts:
+            last_os = os_receipts[-1]
+            resp_doc["os_control"] = last_os
+            resp_doc["schema"] = last_os.get("schema")
+            resp_doc["applied"] = last_os.get("applied")
+            resp_doc["verified_state"] = last_os.get("verified_state")
+            resp_doc["read_back_match"] = last_os.get("read_back_match")
+            resp_doc["receipt_id"] = last_os.get("receipt_id")
+            resp_doc["spoken_reply"] = last_os.get("spoken_reply")
+        return resp_doc
 
     def _handle_observe(self, cmd: Dict[str, Any]) -> Dict[str, Any]:
         """Return latest screen frame JPEG b64 + AT-SPI #N elements + active window + status."""
@@ -1584,12 +1796,42 @@ class AwdiveDaemon:
             except Exception:
                 active_window = {}
 
+        tier_raw = ""
+        resolve_tier = getattr(self, "_resolve_os_tier", None)
+        if callable(resolve_tier):
+            try:
+                tier_raw = str(resolve_tier() or "")
+            except Exception:
+                tier_raw = ""
+        if not tier_raw:
+            theme = getattr(self, "theme", None)
+            if isinstance(theme, dict) and theme.get("ui_shell"):
+                tier_raw = str(theme.get("ui_shell") or "")
+        tier_key = normalize_tier(tier_raw) if tier_raw else "aitheros"
+        policies = TIER_CONTEXT_POLICIES if isinstance(TIER_CONTEXT_POLICIES, dict) else {"hearth": {"privacy_locked": True}}
+        tier_locked = bool(policies.get(tier_key, {}).get("privacy_locked"))
+        cfg = getattr(self, "cfg", None)
+        cfg_mask = bool(cfg.get("privacy_mask", True)) if isinstance(cfg, dict) else True
+        privacy_on = True if tier_locked else cfg_mask
+        aw_cls = str(active_window.get("class") or active_window.get("initialClass") or "")
+        aw_title = str(active_window.get("title") or "")
+        aw_sensitive = privacy_on and (is_sensitive_window_meta(aw_cls, aw_title) or bool(detect_secret_text(aw_title)))
+        if aw_sensitive:
+            active_window = dict(active_window)
+            active_window["title"] = "[REDACTED]"
+            active_window["sensitive"] = True
+
         elements: List[Dict[str, Any]] = []
         for idx, el in enumerate(raw_elements[:max_elements], start=1):
             if isinstance(el, dict):
                 item = dict(el)
                 item.setdefault("id", idx)
                 item.setdefault("ref", f"#{idx}")
+                if privacy_on:
+                    for _k in ("name", "value", "description", "label", "title", "text", "placeholder", "tooltip"):
+                        if item.get(_k):
+                            _cleaned, _had_sec = scrub_inline_secrets(str(item[_k]))
+                            item[_k] = "[REDACTED]" if _had_sec else _cleaned
                 elements.append(item)
 
         status_info: Dict[str, Any] = {}
@@ -1605,7 +1847,7 @@ class AwdiveDaemon:
         status_info["sandbox_active"] = self._is_sandbox_active()
         status_info["version"] = __version__
 
-        return {
+        out_doc: Dict[str, Any] = {
             "ok": True,
             "action": "observe",
             "b64_jpeg": b64_jpeg if include_image else "",
@@ -1615,6 +1857,35 @@ class AwdiveDaemon:
             "element_count": len(elements),
             "status": status_info,
         }
+        if _parse_bool(cmd.get("include_context"), True):
+            try:
+                cm = self._get_context_mgr()
+                cm.set_active_verb("observe")
+                env = cm.capture_envelope(
+                    frame=frame,
+                    active_window=active_window,
+                    include_elements=False,
+                    include_clipboard=False,
+                    max_tokens=500,
+                    fresh=fresh,
+                )
+                out_doc["context"] = {
+                    "schema": env.get("schema"),
+                    "session_id": env.get("session_id"),
+                    "os_tier": env.get("os_tier"),
+                    "workspace_id": env.get("workspace_id"),
+                    "active_window": env.get("active_window"),
+                    "active_verb": env.get("active_verb"),
+                    "recent_steps": env.get("recent_steps"),
+                    "token_budget": env.get("token_budget"),
+                    "privacy_tier": env.get("privacy_tier"),
+                    "scrubbed": env.get("scrubbed", True),
+                    "summary": env.get("summary", ""),
+                    "updated_at": env.get("updated_at"),
+                }
+            except Exception:
+                pass
+        return out_doc
 
     def dispatch_command(self, cmd: Dict[str, Any]) -> Dict[str, Any]:
         action = str(cmd.get("action") or "status").strip().lower()
@@ -1654,13 +1925,57 @@ class AwdiveDaemon:
             }
 
         if action == "status":
-            st = self.engine.get_status()
+            st = dict(self.engine.get_status() or {})
             bridge = self._maybe_bridge()
             integ_summary = (
                 bridge.status_summary()
                 if bridge is not None
                 else self._get_bridge().status_summary(refresh_if_stale_s=0.0)
             )
+            os_tier = self._resolve_os_tier()
+            cm = getattr(self, "context_mgr", None)
+            ctx_summary: Dict[str, Any] = {}
+            if cm is not None:
+                try:
+                    cached_env = getattr(cm, "_last_envelope", None) or {}
+                    pins = cm.get_pins()
+                    recent_cnt = len(cm.ledger.recent(6))
+                    ctx_summary = {
+                        "schema": "aither.context.v1",
+                        "session_id": str(cached_env.get("session_id") or getattr(cm, "_session_id", "")),
+                        "os_tier": os_tier,
+                        "active_verb": str(cached_env.get("active_verb") or getattr(cm, "_active_verb", "idle")),
+                        "workspace_id": str(cached_env.get("workspace_id") or ""),
+                        "recent_steps_count": recent_cnt,
+                        "token_budget": int(
+                            cached_env.get("token_budget")
+                            or (cached_env.get("budget") or {}).get("max_tokens")
+                            or 900
+                        ),
+                        "privacy_tier": str(cached_env.get("privacy_tier") or "operator_scoped"),
+                        "pins": pins,
+                        "ledger_count": len(cm.ledger.recent(32)),
+                    }
+                except Exception:
+                    ctx_summary = {}
+
+            get_route = getattr(self.engine, "get_model_route", None)
+            model_route = st.get("model_route") or (get_route() if callable(get_route) else {})
+            get_usage = getattr(self.engine, "get_usage_summary", None)
+            usage_summary = st.get("usage_summary") or (get_usage() if callable(get_usage) else {})
+
+            tel_summary: Dict[str, Any] = {"action_count": 0, "last_run_file": None}
+            eng_tel = getattr(self.engine, "_telemetry", None)
+            if eng_tel is not None:
+                try:
+                    recs = eng_tel.get_records()
+                    tel_summary = {
+                        "action_count": len(recs),
+                        "last_run_file": str(getattr(eng_tel, "path", "") or ""),
+                    }
+                except Exception:
+                    pass
+
             st.update({
                 "ok": True,
                 "version": __version__,
@@ -1669,6 +1984,7 @@ class AwdiveDaemon:
                 "os_preset": self.theme.get("preset"),
                 "os_brand": self.theme.get("brand_name"),
                 "ui_shell": self.theme.get("ui_shell", "aitheros"),
+                "os_tier": os_tier,
                 "layout_mode": self.theme.get("layout_mode", "command"),
                 "kicker_brand": self.theme.get("kicker_brand", "AITHEROS"),
                 "kicker_glyph": self.theme.get("kicker_glyph", "◆"),
@@ -1678,6 +1994,10 @@ class AwdiveDaemon:
                 "submap_active": self.submap_active,
                 "sandbox_active": self._is_sandbox_active(),
                 "integrations": integ_summary,
+                "context": ctx_summary,
+                "model_route": model_route,
+                "usage_summary": usage_summary,
+                "telemetry_summary": tel_summary,
                 "config": dict(self.cfg),
             })
             return st
@@ -1690,6 +2010,86 @@ class AwdiveDaemon:
 
         if action == "swarm":
             return self._handle_swarm(cmd)
+
+        if action in ("swarm_status", "swarm-status"):
+            include_edge = _parse_bool(cmd.get("include_edge"), False)
+            return {
+                "ok": True,
+                "action": "swarm_status",
+                "planes": self._get_bridge().probe_swarm_planes(include_edge=include_edge),
+            }
+
+        if action in ("swarm_triage", "swarm-triage"):
+            payload_txt = str(cmd.get("payload") or cmd.get("command") or cmd.get("goal") or "").strip()
+            if not payload_txt:
+                return {"ok": False, "action": "swarm_triage", "error": "payload required"}
+            use_edge = _parse_bool(cmd.get("use_edge"), False)
+            res = self._get_bridge().triage_microsec(payload_txt, use_edge=use_edge, timeout_s=cmd.get("timeout_s"))
+            return {"action": "swarm_triage", **res}
+
+        if action in ("os_control", "os-control"):
+            cid = str(cmd.get("control_id") or "").strip()
+            if not cid and cmd.get("command"):
+                parsed = os_control.parse_os_control(str(cmd["command"]))
+                if parsed is None:
+                    return {"ok": False, "action": "os_control", "error": "unmatched os_control command"}
+                act_doc = parsed
+            elif cid:
+                act_doc = {
+                    "type": "os_control",
+                    "control_id": cid,
+                    "params": dict(cmd.get("params") or {}) if isinstance(cmd.get("params"), dict) else {},
+                }
+            else:
+                return {"ok": False, "action": "os_control", "error": "control_id or command required"}
+            res = os_control.execute_os_control(
+                act_doc,
+                engine=getattr(self, "engine", None),
+                daemon=self,
+                os_tier=str(cmd.get("os_tier") or self._resolve_os_tier()),
+            )
+            return {"action": "os_control", **res}
+
+        if action in ("os_control_state", "os-control-state", "os_state"):
+            return {
+                "action": "os_control_state",
+                **os_control.get_os_control_state(engine=getattr(self, "engine", None), daemon=self),
+            }
+
+        if action in ("os_control_confirm", "os-control-confirm", "os_confirm"):
+            approved = _parse_bool(cmd.get("approved"), True)
+            had_pending = bool(getattr(self, "_pending_os_confirm", None) or getattr(getattr(self, "engine", None), "_pending_confirm", None))
+            self._handle_confirm(approved)
+            return {
+                "ok": True,
+                "action": "os_control_confirm",
+                "approved": approved,
+                "had_pending": had_pending,
+            }
+
+        if action == "usage":
+            eng = getattr(self, "engine", None)
+            get_usage = getattr(eng, "get_usage_summary", None) if eng is not None else None
+            usage = get_usage() if callable(get_usage) else {"ok": True, "total_requests": 0, "total_tokens": 0, "by_key": {}}
+            return {"action": "usage", "os_tier": self._resolve_os_tier(), **usage}
+
+        if action == "quotas":
+            tel_mod = _load_optional_awdive_module("telemetry")
+            probe_fn = getattr(tel_mod, "probe_quotas", None) if tel_mod is not None else None
+            tenant = str(cmd.get("tenant_id") or "default")
+            allow_tests = _parse_bool(cmd.get("allow_in_tests"), False)
+            q_doc = (
+                probe_fn(tenant_id=tenant, allow_in_tests=allow_tests)
+                if callable(probe_fn)
+                else {"ok": True, "tenant_id": tenant}
+            )
+            eng = getattr(self, "engine", None)
+            get_usage = getattr(eng, "get_usage_summary", None) if eng is not None else None
+            return {
+                "action": "quotas",
+                **q_doc,
+                "local_usage": get_usage() if callable(get_usage) else {},
+            }
 
         if action == "pulse":
             try:
@@ -1808,8 +2208,6 @@ class AwdiveDaemon:
                 mode = req_mode or "drive"
             if mode not in ("drive", "guide", "background", "dry-run"):
                 return {"ok": False, "action": action, "error": f"invalid mode: {mode}"}
-            if isinstance(cmd.get("context"), dict):
-                self._get_context_mgr().merge_external_context(cmd["context"])
             use_sandbox = _parse_bool(cmd.get("sandbox"), False)
             if mode != "drive":
                 # Guarantee pointer-free modes (background, guide, dry-run) never hold takeover submap
@@ -1849,9 +2247,13 @@ class AwdiveDaemon:
                         "dry_run": True,
                         "sandbox": sb_res,
                     }
+                if isinstance(cmd.get("context"), dict):
+                    self._get_context_mgr().merge_external_context(cmd["context"], preserve_on_next_start=True)
                 self._ui_call(lambda: (self._handle_settings_change({"mode": mode}), self.hud.present() if self.hud else None))
                 eng_res = self.engine.start_task(goal, mode=mode)
                 return {**eng_res, "sandbox": sb_res}
+            if isinstance(cmd.get("context"), dict):
+                self._get_context_mgr().merge_external_context(cmd["context"], preserve_on_next_start=True)
             GLib.idle_add(lambda: (self._handle_settings_change({"mode": mode}), self.hud.present() if self.hud else None, False)[2])
             return self.engine.start_task(goal, mode=mode)
 
@@ -1861,14 +2263,21 @@ class AwdiveDaemon:
             conv = []
             from .wayland_input import monitor_logical_bounds
             _ox, _oy, lw, lh, _sc = monitor_logical_bounds()
+            inp = getattr(getattr(self, "engine", None), "input", None)
+            def _norm_to_log(nx: float, ny: float) -> Tuple[int, int]:
+                if inp is not None and callable(getattr(inp, "norm_to_logical", None)):
+                    return inp.norm_to_logical(float(nx), float(ny))
+                cx = max(0.0, min(1000.0, float(nx)))
+                cy = max(0.0, min(1000.0, float(ny)))
+                return (_ox + int(round(cx / 1000.0 * lw)), _oy + int(round(cy / 1000.0 * lh)))
             for sh in shapes:
                 if not isinstance(sh, dict):
                     continue
                 item = dict(sh)
                 if "lx" not in item and "x" in item and "y" in item:
-                    item["lx"], item["ly"] = self.engine.input.norm_to_logical(float(item["x"]), float(item["y"]))
+                    item["lx"], item["ly"] = _norm_to_log(float(item["x"]), float(item["y"]))
                 if "lx2" not in item and "x2" in item and "y2" in item:
-                    item["lx2"], item["ly2"] = self.engine.input.norm_to_logical(float(item["x2"]), float(item["y2"]))
+                    item["lx2"], item["ly2"] = _norm_to_log(float(item["x2"]), float(item["y2"]))
                 if "lw" not in item and "w" in item and "h" in item:
                     item["lw"] = max(12, int(round(float(item["w"]) * lw / 1000.0)))
                     item["lh"] = max(12, int(round(float(item["h"]) * lh / 1000.0)))
@@ -2034,6 +2443,20 @@ class AwdiveDaemon:
                     self._send(200, daemon.dispatch_command({"action": "scope"}))
                 elif p == "/integrations":
                     self._send(200, daemon.dispatch_command({"action": "integrations"}))
+                elif p == "/usage":
+                    self._send(200, daemon.dispatch_command({"action": "usage"}))
+                elif p == "/quotas":
+                    qs = urllib.parse.parse_qs(query)
+                    q_cmd: Dict[str, Any] = {"action": "quotas"}
+                    if qs.get("tenant_id"):
+                        q_cmd["tenant_id"] = qs["tenant_id"][0]
+                    self._send(200, daemon.dispatch_command(q_cmd))
+                elif p == "/swarm/status":
+                    qs = urllib.parse.parse_qs(query)
+                    inc_edge = _parse_bool((qs.get("include_edge") or ["0"])[0], False)
+                    self._send(200, daemon.dispatch_command({"action": "swarm_status", "include_edge": inc_edge}))
+                elif p in ("/os-control/state", "/os/state"):
+                    self._send(200, daemon.dispatch_command({"action": "os_control_state"}))
                 elif p == "/telemetry":
                     qs = urllib.parse.parse_qs(query)
                     tel_cmd: Dict[str, Any] = {"action": "telemetry"}
@@ -2050,6 +2473,8 @@ class AwdiveDaemon:
                     obs_cmd: Dict[str, Any] = {"action": "observe"}
                     if qs.get("include_image"):
                         obs_cmd["include_image"] = _parse_bool(qs["include_image"][0], True)
+                    if qs.get("include_context"):
+                        obs_cmd["include_context"] = _parse_bool(qs["include_context"][0], True)
                     if qs.get("fresh"):
                         obs_cmd["fresh"] = _parse_bool(qs["fresh"][0], False)
                     if qs.get("max_elements"):
@@ -2121,6 +2546,16 @@ class AwdiveDaemon:
                     data["push"] = True
                 elif p == "swarm":
                     data["action"] = "swarm"
+                elif p in ("swarm/status", "swarm-status"):
+                    data["action"] = "swarm_status"
+                elif p == "swarm/triage":
+                    data["action"] = "swarm_triage"
+                elif p in ("os-control", "os/control"):
+                    data["action"] = "os_control"
+                elif p in ("os-control/state", "os/state", "os-control-state"):
+                    data["action"] = "os_control_state"
+                elif p in ("os/confirm", "os-control/confirm"):
+                    data["action"] = "os_control_confirm"
                 elif p == "instant":
                     data["action"] = "instant"
                 elif p in ("context/pin", "context-pin"):

@@ -25,7 +25,18 @@ _LIVE_DOM = _LIVE_LIB / "awdive" / "dom_bridge.py"
 
 
 def _load_modules() -> Tuple[Any, Any, Any]:
-    """Load (dom_bridge, agent_engine, ScreenFrame) preferring ~/.local/lib/awdive when present."""
+    """Load (dom_bridge, agent_engine, ScreenFrame), preferring repo/worktree when present."""
+    root = Path(__file__).resolve().parents[1]
+    if (root / "awdive" / "dom_bridge.py").is_file():
+        tests_dir = str(Path(__file__).resolve().parent)
+        if tests_dir not in sys.path:
+            sys.path.insert(0, tests_dir)
+        from _pkg_isolation import ensure_worktree_pkg
+
+        ensure_worktree_pkg("awdive/dom_bridge.py")
+        import awdive.agent_engine as ae
+        import awdive.dom_bridge as db
+        return db, ae, ae.ScreenFrame
     if _LIVE_DOM.is_file():
         pkg_dir = _LIVE_LIB / "awdive"
         existing_dom = sys.modules.get("awdive.dom_bridge")

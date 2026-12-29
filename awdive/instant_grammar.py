@@ -473,6 +473,11 @@ def match_instant_command(
         name = re.sub(r"^(?:the|my)\s+", "", rest, flags=re.I).strip()
         name = re.sub(r"\s+(?:app|application)$", "", name, flags=re.I).strip()
         name = re.sub(r"\s+folder$", "", name, flags=re.I).strip()
+        if name.lower().startswith("control center"):
+            return match_os_control_command(text)
+        os_open = match_os_control_command(text)
+        if os_open is not None:
+            return os_open
         if (
             not name
             or len(name) > MAX_OPEN_CHARS
@@ -814,5 +819,124 @@ def match_os_control_command(text: str) -> Optional[InstantMatch]:
         verb_s, svc_name = m_svc.group(1), m_svc.group(2).strip()
         cid_s = f"service.{verb_s}"
         return _os_match(cid_s, {"service": svc_name}, raw, f"instant os_control {cid_s} ({svc_name})")
+
+    # Shell layout & theme
+    m_layout = re.match(
+        r"^(?:enter|switch\s+to|enable|set|use)\s+(zen|minimal|command)\s+(?:mode|layout)$",
+        low,
+    )
+    if m_layout:
+        lm_raw = m_layout.group(1).lower()
+        lm = "minimal" if lm_raw in ("zen", "minimal") else "command"
+        return _os_match("shell.layout.set", {"layout_mode": lm}, raw, f"instant os_control shell.layout.set ({lm})")
+
+    m_theme = re.match(
+        r"^(?:switch|set|change)\s+(?:the\s+)?(?:os\s+)?theme\s+(?:to\s+)?([a-z0-9_-]{2,24})$",
+        low,
+    )
+    if m_theme:
+        th = m_theme.group(1).lower()
+        return _os_match("shell.theme.set", {"theme": th}, raw, f"instant os_control shell.theme.set ({th})")
+
+    # Action Bar / MMO Hotbar (hotbar.*)
+    m_hb_step = re.match(
+        r"^(?:(next|forward|cycle)|(prev(?:ious)?|back))\s+(?:hotbar|action\s*bar)\s+layer$|"
+        r"^(?:cycle|switch)\s+(?:the\s+)?(?:hotbar|action\s*bar)\s+layer(?:\s+(next|prev(?:ious)?))?$",
+        low,
+    )
+    if m_hb_step:
+        is_prev = bool(m_hb_step.group(2)) or bool(m_hb_step.group(3) and m_hb_step.group(3).startswith("prev"))
+        delta = -1 if is_prev else 1
+        return _os_match("hotbar.layer.step", {"delta": delta}, raw, f"instant os_control hotbar.layer.step ({delta:+d})")
+
+    m_hb_layer = re.match(
+        r"^(?:(?:switch|set|select|go)\s+(?:to\s+)?(?:the\s+)?)?(?:hotbar|action\s*bar)\s+layer\s+([1-6]|dock|apps|skills|spirits)$",
+        low,
+    )
+    if m_hb_layer:
+        layer_val = m_hb_layer.group(1).lower()
+        return _os_match("hotbar.layer.set", {"layer": layer_val}, raw, f"instant os_control hotbar.layer.set ({layer_val})")
+
+    m_hb_slot = re.match(
+        r"^(?:(?:activate|press|select|trigger|use)\s+(?:the\s+)?)?(?:hotbar|action\s*bar)\s+slot\s+(\d{1,2})$",
+        low,
+    )
+    if m_hb_slot:
+        slot_num = max(1, min(10, int(m_hb_slot.group(1))))
+        return _os_match("hotbar.slot.activate", {"slot": slot_num}, raw, f"instant os_control hotbar.slot.activate ({slot_num})")
+
+    m_hb_adapt = re.match(
+        r"^(?:(enable|turn\s+on|activate)|(disable|turn\s+off|deactivate)|(toggle))\s+(?:the\s+)?adaptive\s+(?:action\s*bar|hotbar)$",
+        low,
+    )
+    if m_hb_adapt:
+        if m_hb_adapt.group(3):
+            return _os_match("hotbar.adaptive.set", {"toggle": True}, raw, "instant os_control hotbar.adaptive.set (toggle)")
+        en = bool(m_hb_adapt.group(1))
+        return _os_match("hotbar.adaptive.set", {"enabled": en}, raw, f"instant os_control hotbar.adaptive.set ({'on' if en else 'off'})")
+
+    m_hb_dock = re.match(
+        r"^dock\s+(?:the\s+)?(?:hotbar|action\s*bar)\s+(bottom|top|left|right|auto)$",
+        low,
+    )
+    if m_hb_dock:
+        pos = m_hb_dock.group(1).lower()
+        return _os_match("hotbar.dock", {"position": pos}, raw, f"instant os_control hotbar.dock ({pos})")
+
+    if re.match(r"^dock\s+(?:the\s+)?(?:active\s+|current\s+)?window$", low):
+        return _os_match("hotbar.dock", {"target": "active_window"}, raw, "instant os_control hotbar.dock (active_window)")
+
+    m_hb_recall = re.match(r"^recall\s+(?:(all)\s+)?windows?$", low)
+    if m_hb_recall:
+        recall_all = bool(m_hb_recall.group(1))
+        return _os_match("hotbar.recall", {"all": recall_all}, raw, f"instant os_control hotbar.recall (all={recall_all})")
+
+    # Context Management (context.*)
+    if re.match(r"^(?:pin|freeze)\s+(?:the\s+|active\s+|current\s+)?context$", low):
+        return _os_match("context.pin", {"active": True, "frozen": True}, raw, "instant os_control context.pin")
+    if re.match(r"^(?:unpin|unfreeze)\s+(?:the\s+)?context$", low):
+        return _os_match("context.pin", {"clear": True}, raw, "instant os_control context.pin (clear)")
+    if re.match(r"^(?:clear|reset)\s+(?:the\s+)?context$", low):
+        return _os_match("context.reset", {"clear_pins": True}, raw, "instant os_control context.reset")
+    if re.match(r"^(?:(?:show|get|read|inspect)\s+|what(?:\s+is|\'s)\s+(?:my\s+|the\s+)?)context$", low):
+        return _os_match("context.show", {}, raw, "instant os_control context.show")
+
+    # Model Route Selection (model.*)
+    m_mod_preset = re.match(
+        r"^(?:use|switch\s+to|select|set)\s+(?:the\s+)?(fast|quick|balanced|reasoning|deep|vision|auto)\s+model(?:\s+route)?$",
+        low,
+    )
+    if m_mod_preset:
+        tgt = m_mod_preset.group(1).lower()
+        if tgt == "quick":
+            tgt = "fast"
+        elif tgt == "deep":
+            tgt = "reasoning"
+        return _os_match("model.route.set", {"target": tgt}, raw, f"instant os_control model.route.set ({tgt})")
+
+    m_mod_named = re.match(
+        r"^(?:switch|set|change)\s+(?:the\s+)?model(?:\s+route)?\s+(?:to\s+)?([a-z0-9._:/-]{2,48})$",
+        low,
+    )
+    if m_mod_named:
+        tgt = m_mod_named.group(1).strip()
+        return _os_match("model.route.set", {"target": tgt}, raw, f"instant os_control model.route.set ({tgt})")
+
+    if re.match(r"^(?:(?:show|get)\s+|what(?:\s+is|\'s)\s+(?:the\s+)?)(?:active\s+model|model\s+route)$", low):
+        return _os_match("model.route.show", {}, raw, "instant os_control model.route.show")
+
+    # Control Center (control_center.*)
+    m_cc_show = re.match(
+        r"^(?:open|show|toggle)\s+(?:the\s+)?control\s+center"
+        r"(?:\s+(?:on|to)?\s*(?:the\s+)?(?:tab\s+)?(wifi|bluetooth|audio|display|gaming|aither|fleet|fairies|local_ai|local ai|system)(?:\s+tab)?)?$",
+        low,
+    )
+    if m_cc_show:
+        tab = re.sub(r"\s+", "_", str(m_cc_show.group(1) or "").strip().lower())
+        params: Dict[str, Any] = {"tab": tab} if tab else {}
+        return _os_match("control_center.show", params, raw, f"instant os_control control_center.show ({tab or 'default'})")
+
+    if re.match(r"^(?:close|hide)\s+(?:the\s+)?control\s+center$", low):
+        return _os_match("control_center.hide", {}, raw, "instant os_control control_center.hide")
 
     return None

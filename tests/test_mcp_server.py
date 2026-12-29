@@ -22,28 +22,17 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from unittest import mock
 
-LIB_DIR = (Path.home() / ".local" / "lib").resolve()
-BIN_PATH = (Path.home() / ".local" / "bin" / "awdive").resolve()
+_TESTS_DIR = str(Path(__file__).resolve().parent)
+if _TESTS_DIR not in sys.path:
+    sys.path.insert(0, _TESTS_DIR)
+from _pkg_isolation import REPO_ROOT as _ROOT, ensure_worktree_pkg, preferred_bin_path  # noqa: E402
+
+LIB_DIR = ensure_worktree_pkg("awdive/mcp_server.py")
+BIN_PATH = preferred_bin_path()
 
 
 def _ensure_live_pkg() -> None:
-    lib_str = str(LIB_DIR)
-    if lib_str in sys.path:
-        sys.path.remove(lib_str)
-    sys.path.insert(0, lib_str)
-    for mod_name in list(sys.modules):
-        if mod_name == "awdive" or mod_name.startswith("awdive."):
-            mod = sys.modules.get(mod_name)
-            mod_file = getattr(mod, "__file__", None) or ""
-            try:
-                resolved = str(Path(mod_file).resolve()) if mod_file else ""
-            except OSError:
-                resolved = ""
-            if not resolved.startswith(lib_str + "/"):
-                sys.modules.pop(mod_name, None)
-
-
-_ensure_live_pkg()
+    ensure_worktree_pkg("awdive/mcp_server.py")
 
 from awdive import daemon as daemon_mod  # noqa: E402
 from awdive import mcp_server as mcp_mod  # noqa: E402
@@ -230,6 +219,7 @@ class TestMCPJsonRpcCore(unittest.TestCase):
                 "awdive_annotate",
                 "awdive_instant",
                 "awdive_stop",
+                "awdive_context",
             ],
         )
         for tool in tools:
@@ -364,6 +354,55 @@ class TestMCPJsonRpcCore(unittest.TestCase):
         self.assertFalse(stop_r["result"]["isError"])
         self.assertTrue(json.loads(stop_r["result"]["content"][0]["text"])["submap_reset"])
 
+        # 7. awdive_context + context forwarding on run/guide/instant
+        ctx_payload = {"schema": "aither.context.v1", "os_tier": "homeos", "workspace_id": "2", "active_verb": "drive"}
+        srv.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 17,
+                "method": "tools/call",
+                "params": {"name": "awdive_run", "arguments": {"goal": "Open Notes", "context": ctx_payload}},
+            }
+        )
+        srv.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 18,
+                "method": "tools/call",
+                "params": {"name": "awdive_guide", "arguments": {"goal": "Find Save", "context": ctx_payload}},
+            }
+        )
+        srv.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 19,
+                "method": "tools/call",
+                "params": {"name": "awdive_instant", "arguments": {"command": "scroll down", "context": ctx_payload}},
+            }
+        )
+        self.assertEqual(bridge.calls[-3][1]["context"], ctx_payload)
+        self.assertEqual(bridge.calls[-2][1]["context"], ctx_payload)
+        self.assertEqual(bridge.calls[-1][1]["context"], ctx_payload)
+
+        for op, exp_action in (
+            ("get", "context"),
+            ("pin", "context_pin"),
+            ("reset", "context_reset"),
+            ("ledger", "ledger"),
+            ("rollback", "rollback"),
+        ):
+            ctx_r = srv.handle_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 20,
+                    "method": "tools/call",
+                    "params": {"name": "awdive_context", "arguments": {"op": op, "limit": 5}},
+                }
+            )
+            assert ctx_r is not None
+            self.assertFalse(ctx_r["result"]["isError"])
+            self.assertEqual(bridge.calls[-1][0], exp_action)
+
     def test_stdio_transport_roundtrip(self) -> None:
         bridge = _MockBridge()
         lines = [
@@ -381,7 +420,7 @@ class TestMCPJsonRpcCore(unittest.TestCase):
         # 4 responses (notification produces no output)
         self.assertEqual(len(out_msgs), 4)
         self.assertEqual(out_msgs[0]["id"], 1)
-        self.assertEqual(len(out_msgs[1]["result"]["tools"]), 6)
+        self.assertEqual(len(out_msgs[1]["result"]["tools"]), 7)
         self.assertEqual(out_msgs[2]["error"]["code"], mcp_mod.ERR_PARSE)
         self.assertEqual(out_msgs[3]["error"]["code"], mcp_mod.ERR_METHOD_NOT_FOUND)
 
@@ -461,7 +500,7 @@ class TestMCPStreamableHTTPAuth(unittest.TestCase):
             with urllib.request.urlopen(req_list, timeout=3.0) as resp:
                 self.assertEqual(resp.status, 200)
                 body = json.loads(resp.read().decode("utf-8"))
-                self.assertEqual(len(body["result"]["tools"]), 6)
+                self.assertEqual(len(body["result"]["tools"]), 7)
 
             # 5. Authenticated notification -> 202 Accepted
             notif_body = json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}}).encode("utf-8")
@@ -685,7 +724,7 @@ class TestHudModeCycleAndCLI(unittest.TestCase):
         out_lines = [json.loads(ln) for ln in proc.stdout.splitlines() if ln.strip()]
         self.assertEqual(len(out_lines), 2)
         self.assertEqual(out_lines[0]["result"]["serverInfo"]["name"], "awdive")
-        self.assertEqual(len(out_lines[1]["result"]["tools"]), 6)
+        self.assertEqual(len(out_lines[1]["result"]["tools"]), 7)
 
         # 2. Live CLI `awdive mcp --http` refuses missing/short token cleanly
         env_no_tok = {k: v for k, v in os.environ.items() if k != mcp_mod.TOKEN_ENV_VAR}

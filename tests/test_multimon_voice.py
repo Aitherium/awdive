@@ -7,6 +7,7 @@ import json
 import math
 import os
 import struct
+import sys
 import threading
 import time
 import unittest
@@ -15,6 +16,13 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from unittest import mock
 
 import cairo
+
+_TESTS_DIR = str(Path(__file__).resolve().parent)
+if _TESTS_DIR not in sys.path:
+    sys.path.insert(0, _TESTS_DIR)
+from _pkg_isolation import ensure_worktree_pkg  # noqa: E402
+
+ensure_worktree_pkg()
 
 from awdive import overlay_hud, voice_io, wayland_input
 

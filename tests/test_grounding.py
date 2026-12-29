@@ -22,7 +22,17 @@ _LIVE_ENGINE = _LIVE_LIB / "awdive" / "agent_engine.py"
 
 
 def _load_live_agent_engine():
-    """Always exercise the live ~/.local/lib/awdive/agent_engine.py when present."""
+    """Always exercise the repo/worktree awdive/agent_engine.py when present, else ~/.local/lib."""
+    root = Path(__file__).resolve().parents[1]
+    if (root / "awdive" / "agent_engine.py").is_file():
+        tests_dir = str(Path(__file__).resolve().parent)
+        if tests_dir not in sys.path:
+            sys.path.insert(0, tests_dir)
+        from _pkg_isolation import ensure_worktree_pkg
+
+        ensure_worktree_pkg("awdive/agent_engine.py")
+        import awdive.agent_engine as ae
+        return ae
     if _LIVE_ENGINE.is_file():
         if str(_LIVE_LIB) not in sys.path:
             sys.path.insert(0, str(_LIVE_LIB))
@@ -668,7 +678,8 @@ class TestPostActionVerifyAndContextFusion(unittest.TestCase):
                 "actions": [{"type": "done", "summary": "Verified copied paragraph"}],
             }
 
-        with mock.patch.object(agent_engine, "_read_clipboard_text", side_effect=_fake_clip), \
+        with mock.patch.object(agent_engine, "_try_awxr_spatial_command", return_value=None), \
+             mock.patch.object(agent_engine, "_read_clipboard_text", side_effect=_fake_clip), \
              mock.patch.object(eng.input, "connect"), \
              mock.patch.object(eng.input, "reset_takeover"), \
              mock.patch.object(eng.input, "check_physical_takeover", return_value=False), \
