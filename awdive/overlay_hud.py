@@ -938,6 +938,9 @@ class AwdiveHudWindow(Gtk.Window):
         on_settings_change: Callable[[Dict[str, Any]], None],
         on_clear_annotations: Callable[[], None],
         on_scope_toggle: Optional[Callable[[bool], None]] = None,
+        on_context_pin: Optional[Callable[[bool], None]] = None,
+        on_context_reset: Optional[Callable[[], None]] = None,
+        on_rollback: Optional[Callable[[], None]] = None,
         is_global_submap_active: Optional[Callable[[], bool]] = None,
     ) -> None:
         super().__init__()
@@ -953,6 +956,9 @@ class AwdiveHudWindow(Gtk.Window):
         self._on_settings_change = on_settings_change
         self._on_clear_annotations = on_clear_annotations
         self._on_scope_toggle = on_scope_toggle
+        self._on_context_pin = on_context_pin
+        self._on_context_reset = on_context_reset
+        self._on_rollback = on_rollback
         self._is_global_submap_active = is_global_submap_active
         self._last_esc_ts = 0.0
         self._active = False
@@ -1104,10 +1110,10 @@ class AwdiveHudWindow(Gtk.Window):
             cs_row.append(b)
         box.append(cs_row)
 
-        # Overlay color row
+        # Overlay color row (4-tier OS presets + custom auras)
         oc_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
         oc_row.append(Gtk.Label(label="Aura:"))
-        for key in ("auto", "uprize", "aither", "amber", "rose", "violet"):
+        for key in ("auto", "hearth", "aither", "uprize", "fairies", "amber", "rose", "violet"):
             b = Gtk.Button(label=key.capitalize())
             b.add_css_class("awdive-btn")
             b.connect("clicked", lambda _b, k=key: self._set_opt("overlay_color", k))
@@ -1132,10 +1138,31 @@ class AwdiveHudWindow(Gtk.Window):
 
         self._scope_btn = Gtk.ToggleButton(label="Scope to Active Window")
         self._scope_btn.add_css_class("awdive-btn")
-        self._scope_btn.set_tooltip_text("Restrict vision capture to the currently active window")
+        self._scope_btn.set_tooltip_text("Restrict vision capture to the currently active window (fail-closed)")
         self._scope_btn.set_active(bool(str(self._cfg.get("scope_window") or "").strip()))
         self._scope_btn.connect("toggled", self._handle_scope_toggled)
         box.append(self._scope_btn)
+
+        # Context controls row: Pin, Reset, Undo (Rollback)
+        ctx_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self._pin_btn = Gtk.ToggleButton(label="📌 Pin Context")
+        self._pin_btn.add_css_class("awdive-btn")
+        self._pin_btn.set_tooltip_text("Pin & freeze context to active window")
+        self._pin_btn.connect("toggled", self._handle_context_pin_toggled)
+        ctx_row.append(self._pin_btn)
+
+        reset_btn = Gtk.Button(label="↺ Reset Context")
+        reset_btn.add_css_class("awdive-btn")
+        reset_btn.set_tooltip_text("Clear rolling context window & pinned items")
+        reset_btn.connect("clicked", lambda *_: (self._on_context_reset() if self._on_context_reset else None, pop.popdown()))
+        ctx_row.append(reset_btn)
+
+        undo_btn = Gtk.Button(label="↩ Undo Step")
+        undo_btn.add_css_class("awdive-btn")
+        undo_btn.set_tooltip_text("Safely roll back the latest undoable computer-use step")
+        undo_btn.connect("clicked", lambda *_: (self._on_rollback() if self._on_rollback else None, pop.popdown()))
+        ctx_row.append(undo_btn)
+        box.append(ctx_row)
 
         clr_btn = Gtk.Button(label="Clear On-Screen Annotations")
         clr_btn.add_css_class("awdive-btn")
@@ -1143,6 +1170,12 @@ class AwdiveHudWindow(Gtk.Window):
         box.append(clr_btn)
 
         return pop
+
+    def _handle_context_pin_toggled(self, widget: Gtk.ToggleButton) -> None:
+        if self._syncing_ui:
+            return
+        if self._on_context_pin:
+            self._on_context_pin(bool(widget.get_active()))
 
     def _handle_privacy_toggled(self, widget: Gtk.CheckButton) -> None:
         if self._syncing_ui:

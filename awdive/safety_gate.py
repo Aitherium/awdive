@@ -291,11 +291,137 @@ def _normalize_action_dict(action: Any) -> Dict[str, Any]:
     return action
 
 
+_OS_CONTROL_RISK_ORDER: Dict[str, int] = {"low": 0, "medium": 1, "high": 2, "deny": 3}
+
+_OS_TIER_SAFETY_POLICY: Dict[str, Dict[str, Any]] = {
+    "hearth": {
+        "confirm_risk_min": "medium",
+        "blocked_scopes": {"services_stop", "firewall", "firewall_disable", "tenant", "cluster", "gpu_posture"},
+    },
+    "aitheros": {
+        "confirm_risk_min": "high",
+        "blocked_scopes": set(),
+    },
+    "uprizeos": {
+        "confirm_risk_min": "medium",
+        "blocked_scopes": {"firewall", "firewall_disable"},
+    },
+    "fairies": {
+        "confirm_risk_min": "high",
+        "blocked_scopes": set(),
+    },
+}
+
+_OS_CONTROL_HIGH_RISK: FrozenSet[str] = frozenset({
+    "power.reboot",
+    "power.poweroff",
+    "power.sleep",
+    "service.stop",
+    "account.tenant.switch",
+    "net.firewall.set",
+})
+
+_OS_CONTROL_MEDIUM_RISK: FrozenSet[str] = frozenset({
+    "power.lock",
+    "power.gpu_posture.set",
+    "service.restart",
+    "service.start",
+    "window.close",
+})
+
+
+def _os_control_scope(control_id: str, params: Dict[str, Any]) -> str:
+    cid = str(control_id or "").strip().lower()
+    if cid == "service.stop":
+        return "services_stop"
+    if cid.startswith("net.firewall"):
+        return "firewall_disable" if params.get("enabled") is False else "firewall"
+    if cid.startswith("account.tenant"):
+        return "tenant"
+    if cid == "power.gpu_posture.set":
+        return "gpu_posture"
+    if cid.startswith("cluster."):
+        return "cluster"
+    return cid.split(".", 1)[0] if "." in cid else cid
+
+
+def _os_control_risk(control_id: str, params: Dict[str, Any]) -> str:
+    cid = str(control_id or "").strip().lower()
+    if cid in _OS_CONTROL_HIGH_RISK:
+        return "high"
+    if cid in ("net.wifi.set", "net.mesh.set") and params.get("enabled") is False:
+        return "high"
+    if cid == "privacy.local_only.set" and params.get("enabled") is False:
+        return "high"
+    if cid in _OS_CONTROL_MEDIUM_RISK:
+        return "medium"
+    return "low"
+
+
+def _evaluate_os_control_action(
+    act: Dict[str, Any],
+    *,
+    os_tier: Optional[str] = None,
+    confirmations_enabled: bool = True,
+) -> SafetyVerdict:
+    cid = str(act.get("control_id") or "").strip().lower()
+    if not cid:
+        return SafetyVerdict(
+            decision="deny",
+            reason="os_control action missing control_id",
+            rule="os_control_invalid",
+        )
+    params = act.get("params") if isinstance(act.get("params"), dict) else {}
+    tier_raw = str(os_tier or act.get("os_tier") or act.get("tier") or "aitheros").strip().lower()
+    tier_aliases = {
+        "home": "hearth",
+        "homeos": "hearth",
+        "hearth": "hearth",
+        "aither": "aitheros",
+        "aitheros": "aitheros",
+        "pro": "aitheros",
+        "uprize": "uprizeos",
+        "uprizeos": "uprizeos",
+        "enterprise": "uprizeos",
+        "fairies": "fairies",
+        "hpc": "fairies",
+        "cluster": "fairies",
+    }
+    tier = tier_aliases.get(tier_raw, "aitheros")
+    pol = _OS_TIER_SAFETY_POLICY.get(tier, _OS_TIER_SAFETY_POLICY["aitheros"])
+    scope = _os_control_scope(cid, params)
+    if scope in pol["blocked_scopes"]:
+        return SafetyVerdict(
+            decision="deny",
+            reason=f"OS control '{cid}' (scope '{scope}') is blocked under OS tier '{tier}'",
+            rule="os_control_tier_denied",
+        )
+    risk = _os_control_risk(cid, params)
+    if _OS_CONTROL_RISK_ORDER[risk] >= _OS_CONTROL_RISK_ORDER[pol["confirm_risk_min"]]:
+        if confirmations_enabled:
+            return SafetyVerdict(
+                decision="confirm",
+                reason=f"OS control '{cid}' ({risk} risk) requires confirmation in tier '{tier}'",
+                rule="os_control_risk_confirm",
+            )
+        return SafetyVerdict(
+            decision="allow",
+            reason=f"confirmations disabled for os_control '{cid}' ({risk} risk)",
+            rule="confirmations_disabled",
+        )
+    return SafetyVerdict(
+        decision="allow",
+        reason=f"os_control '{cid}' ({risk} risk) allowed in tier '{tier}'",
+        rule="os_control_allow",
+    )
+
+
 def evaluate_action(
     action: Dict[str, Any],
     *,
     target_element: Optional[Dict[str, Any]] = None,
     confirmations_enabled: bool = True,
+    os_tier: Optional[str] = None,
 ) -> SafetyVerdict:
     """Evaluate an awdive action against the 3-tier safety gate.
 
@@ -311,6 +437,14 @@ def evaluate_action(
             decision="allow",
             reason=f"safe fast-path for {kind}",
             rule="safe_fast_path",
+        )
+
+    # 0b. Unified OS Control actions (`os_control`) — 4-tier scope + risk gate.
+    if kind == "os_control":
+        return _evaluate_os_control_action(
+            act,
+            os_tier=os_tier,
+            confirmations_enabled=confirmations_enabled,
         )
 
     # 1. Tier 1 — Hard Deny (NEVER bypassed even if confirmations_enabled=False).

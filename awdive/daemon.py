@@ -39,6 +39,7 @@ from .config import (
     load_os_theme,
     save_config,
 )
+from .context_manager import ContextManager, normalize_tier
 from .omnivision_neurons import OmniVisionNeuronBridge
 from .sandbox_dive import SandboxManager
 from .screen_stream import ScreenFrame
@@ -46,6 +47,7 @@ from .voice_io import VoiceIO
 from .wayland_input import (
     enter_takeover_submap,
     get_active_window_info,
+    hyprctl,
     monitor_logical_bounds,
     reset_takeover_submap,
 )
@@ -244,6 +246,7 @@ class AwdiveDaemon:
             tts_url=str(self.cfg.get("tts_url")),
         )
         self.bridge = OmniVisionNeuronBridge()
+        self.context_mgr = ContextManager(bridge=self.bridge, cfg=self.cfg)
         self._last_bridge_sig: Optional[Tuple[str, bool, Any, str]] = None
         self._last_instant_scroll: Optional[Tuple[float, float]] = None
         self.engine = AwdiveEngine(
@@ -256,6 +259,7 @@ class AwdiveDaemon:
             on_speak=lambda txt: self.voice.speak(txt, enabled=bool(self.cfg.get("voice_feedback", True))),
             omnivision_reader=self._read_omnivision_notes,
         )
+        setattr(self.engine, "context_mgr", self.context_mgr)
         self._apply_stream_controls()
         self.sandbox = SandboxManager()
         self._sandbox_auto_owned = False
@@ -540,6 +544,9 @@ class AwdiveDaemon:
             on_settings_change=self._handle_settings_change,
             on_clear_annotations=self._handle_clear_annotations,
             on_scope_toggle=self._handle_scope_toggle_ui,
+            on_context_pin=self._handle_context_pin_ui,
+            on_context_reset=self._handle_context_reset_ui,
+            on_rollback=self._handle_rollback_ui,
             is_global_submap_active=lambda: self.submap_active,
         )
         self._ui_ready = True
@@ -775,9 +782,170 @@ class AwdiveDaemon:
     def _handle_confirm(self, approved: bool) -> None:
         self.engine.resolve_confirmation(approved)
 
+    def _get_context_mgr(self) -> ContextManager:
+        cm = getattr(self, "context_mgr", None)
+        if cm is None:
+            cm = ContextManager(bridge=self._maybe_bridge(), cfg=getattr(self, "cfg", {}))
+            self.context_mgr = cm
+        return cm
+
     def _handle_scope_toggle_ui(self, enabled: bool) -> None:
         target = self._detect_active_window_scope() if enabled else ""
         self._handle_settings_change({"scope_window": target})
+
+    def _handle_context_pin_ui(self, enabled: bool) -> None:
+        target = self._detect_active_window_scope() if enabled else ""
+        res = self._handle_context_pin({"window": target, "frozen": bool(enabled)})
+        if enabled and target:
+            self._handle_settings_change({"scope_window": target})
+        elif not enabled:
+            self._handle_settings_change({"scope_window": ""})
+        if self.hud and hasattr(self.hud, "show_notice"):
+            self._ui_call(lambda: self.hud.show_notice(f"Pinned context: {target}" if target else "Context pin cleared"))
+        return None if res else None
+
+    def _handle_context_reset_ui(self) -> None:
+        self._handle_context_reset({"clear_pins": True})
+        if self.hud and hasattr(self.hud, "show_notice"):
+            self._ui_call(lambda: self.hud.show_notice("Context & session memory reset"))
+
+    def _handle_rollback_ui(self) -> None:
+        res = self._handle_rollback({})
+        msg = (
+            f"Undid {res.get('type', 'action')} ({res.get('method', '')})"
+            if res.get("ok")
+            else f"Undo: {res.get('error', 'nothing to undo')}"
+        )
+        if self.hud and hasattr(self.hud, "show_notice"):
+            self._ui_call(lambda: self.hud.show_notice(msg))
+
+    def _handle_context_get(self, cmd: Dict[str, Any]) -> Dict[str, Any]:
+        cm = self._get_context_mgr()
+        cm.update_cfg(getattr(self, "cfg", {}))
+        fresh = _parse_bool(cmd.get("fresh"), False)
+        include_elements = _parse_bool(cmd.get("include_elements"), True)
+        include_clipboard = _parse_bool(cmd.get("include_clipboard"), True)
+        goal = str(cmd.get("goal") or "").strip()
+        source_surface = str(cmd.get("source_surface") or "awdive").strip() or "awdive"
+        max_tokens: Optional[int] = None
+        if cmd.get("max_tokens") is not None:
+            try:
+                max_tokens = int(cmd["max_tokens"])
+            except (TypeError, ValueError):
+                max_tokens = None
+
+        eng = getattr(self, "engine", None)
+        stream = getattr(eng, "stream", None) if eng is not None else None
+        frame = None
+        if stream is not None:
+            if not fresh and callable(getattr(stream, "get_latest", None)):
+                try:
+                    frame = getattr(stream, "_latest", None)
+                except Exception:
+                    frame = None
+            elif fresh and callable(getattr(stream, "capture_once", None)):
+                try:
+                    frame = stream.capture_once()
+                except Exception:
+                    frame = None
+
+        active_window: Optional[Dict[str, Any]] = None
+        if frame is None:
+            try:
+                active_window = get_active_window_info() or {}
+            except Exception:
+                active_window = {}
+
+        st = eng.get_status() if (eng is not None and callable(getattr(eng, "get_status", None))) else {}
+        env = cm.capture_envelope(
+            frame=frame,
+            active_window=active_window,
+            goal=goal,
+            speed_tier=str(getattr(self, "cfg", {}).get("speed_tier") or "fastest"),
+            source_surface=source_surface,
+            include_elements=include_elements,
+            include_clipboard=include_clipboard,
+            max_tokens=max_tokens,
+            fresh=fresh,
+            run_id=int(getattr(eng, "_run_id", 0) or 0) if eng is not None else 0,
+            step=int(st.get("step") or 0),
+        )
+        return {"ok": True, "action": "context", **env}
+
+    def _handle_context_pin(self, cmd: Dict[str, Any]) -> Dict[str, Any]:
+        cm = self._get_context_mgr()
+        updates: Dict[str, Any] = {}
+        if cmd.get("clear"):
+            updates["clear"] = True
+        else:
+            for k in ("window", "note", "notes", "file", "files", "frozen"):
+                if k in cmd:
+                    updates[k] = cmd[k]
+            if cmd.get("active"):
+                updates["window"] = self._detect_active_window_scope()
+        pins = cm.pin(updates)
+        if "window" in updates or updates.get("clear"):
+            new_win = str(pins.get("window") or "")
+            self._handle_settings_change({"scope_window": new_win})
+        return {"ok": True, "action": "context_pin", "pins": pins}
+
+    def _handle_context_reset(self, cmd: Dict[str, Any]) -> Dict[str, Any]:
+        cm = self._get_context_mgr()
+        clear_pins = _parse_bool(cmd.get("clear_pins"), False)
+        clear_ledger = _parse_bool(cmd.get("clear_ledger"), False)
+        eng = getattr(self, "engine", None)
+        if eng is not None and callable(getattr(eng, "reset_session", None)):
+            try:
+                eng.reset_session()
+            except Exception:
+                pass
+        res = cm.reset(clear_pins=clear_pins, clear_ledger=clear_ledger)
+        if clear_pins:
+            self._handle_settings_change({"scope_window": ""})
+        return {"action": "context_reset", **res}
+
+    def _handle_ledger(self, cmd: Dict[str, Any]) -> Dict[str, Any]:
+        cm = self._get_context_mgr()
+        try:
+            limit = int(cmd.get("limit") or 20)
+        except (TypeError, ValueError):
+            limit = 20
+        entries = cm.ledger.recent(limit=limit)
+        return {"ok": True, "action": "ledger", "count": len(entries), "entries": entries}
+
+    def _handle_rollback(self, cmd: Dict[str, Any]) -> Dict[str, Any]:
+        cm = self._get_context_mgr()
+        eng = getattr(self, "engine", None)
+        inp = getattr(eng, "input", None) if eng is not None else None
+
+        def _key_fn(combo: str) -> None:
+            if inp is not None and callable(getattr(inp, "press_key_combo", None)):
+                inp.press_key_combo(combo)
+
+        def _ws_fn(ws: str) -> None:
+            hyprctl("dispatch", "workspace", ws)
+
+        def _clip_fn(txt: str) -> None:
+            import shutil as _sh
+            import subprocess as _sp
+            if _sh.which("wl-copy"):
+                _sp.run(["wl-copy", "--type", "text/plain", "--"], input=txt.encode("utf-8"), timeout=1.0, check=False)
+
+        def _scroll_fn(dy: float) -> None:
+            if inp is not None and callable(getattr(inp, "scroll", None)):
+                lx, ly = inp.norm_to_logical(500.0, 500.0)
+                inp.scroll(lx, ly, dy=dy, dx=0.0, speed="fast")
+
+        res = cm.ledger.rollback_latest(
+            key_fn=_key_fn if inp is not None else None,
+            workspace_fn=_ws_fn,
+            clipboard_restore_fn=_clip_fn,
+            scroll_fn=_scroll_fn if inp is not None else None,
+        )
+        bridge = self._maybe_bridge()
+        if bridge is not None and res.get("ok"):
+            bridge.emit_neuron_pulse_async("safety", "decision_gate", 0.7, f"Rollback: {res.get('type')} ({res.get('method')})")
+        return {"action": "rollback", **res}
 
     def _handle_settings_change(self, updates: Dict[str, Any]) -> None:
         clean_updates = dict(updates or {})
@@ -1135,6 +1303,8 @@ class AwdiveDaemon:
             return {"ok": False, "action": "instant", "error": "command required"}
 
         dry_run = _parse_bool(cmd.get("dry_run"), False)
+        if isinstance(cmd.get("context"), dict):
+            self._get_context_mgr().merge_external_context(cmd["context"])
         confirmations_enabled = bool(getattr(self, "cfg", {}).get("require_confirm_high_risk", True))
         active_app = str(cmd.get("active_app") or "").strip()
         if not active_app:
@@ -1562,6 +1732,21 @@ class AwdiveDaemon:
         if action == "observe":
             return self._handle_observe(cmd)
 
+        if action == "context":
+            return self._handle_context_get(cmd)
+
+        if action in ("context_pin", "context-pin"):
+            return self._handle_context_pin(cmd)
+
+        if action in ("context_reset", "context-reset"):
+            return self._handle_context_reset(cmd)
+
+        if action == "ledger":
+            return self._handle_ledger(cmd)
+
+        if action == "rollback":
+            return self._handle_rollback(cmd)
+
         if action == "toggle":
             def _do() -> bool:
                 if not self.hud:
@@ -1602,16 +1787,20 @@ class AwdiveDaemon:
 
         if action in ("run", "drive", "guide", "background"):
             goal = str(cmd.get("goal") or cmd.get("prompt") or "").strip()
-            if action == "drive":
-                mode = "drive"
-            elif action == "guide":
+            req_mode = str(cmd.get("mode") or "").strip().lower()
+            if action == "guide":
                 mode = "guide"
             elif action == "background":
                 mode = "background"
+            elif action == "drive":
+                # Respect explicit safe mode overrides (e.g. mode="guide") so callers never escalate silently!
+                mode = req_mode if req_mode in ("drive", "guide", "background", "dry-run") else "drive"
             else:
-                mode = str(cmd.get("mode") or "drive").strip().lower()
+                mode = req_mode or "drive"
             if mode not in ("drive", "guide", "background", "dry-run"):
                 return {"ok": False, "action": action, "error": f"invalid mode: {mode}"}
+            if isinstance(cmd.get("context"), dict):
+                self._get_context_mgr().merge_external_context(cmd["context"])
             use_sandbox = _parse_bool(cmd.get("sandbox"), False)
             if mode != "drive":
                 # Guarantee pointer-free modes (background, guide, dry-run) never hold takeover submap
@@ -1841,6 +2030,32 @@ class AwdiveDaemon:
                         except ValueError:
                             pass
                     self._send(200, daemon.dispatch_command(obs_cmd))
+                elif p == "/context":
+                    qs = urllib.parse.parse_qs(query)
+                    ctx_cmd: Dict[str, Any] = {"action": "context"}
+                    if qs.get("fresh"):
+                        ctx_cmd["fresh"] = _parse_bool(qs["fresh"][0], False)
+                    if qs.get("include_elements"):
+                        ctx_cmd["include_elements"] = _parse_bool(qs["include_elements"][0], True)
+                    if qs.get("include_clipboard"):
+                        ctx_cmd["include_clipboard"] = _parse_bool(qs["include_clipboard"][0], True)
+                    if qs.get("max_tokens"):
+                        try:
+                            ctx_cmd["max_tokens"] = int(qs["max_tokens"][0])
+                        except ValueError:
+                            pass
+                    if qs.get("goal"):
+                        ctx_cmd["goal"] = qs["goal"][0]
+                    self._send(200, daemon.dispatch_command(ctx_cmd))
+                elif p == "/ledger":
+                    qs = urllib.parse.parse_qs(query)
+                    led_cmd: Dict[str, Any] = {"action": "ledger"}
+                    if qs.get("limit"):
+                        try:
+                            led_cmd["limit"] = int(qs["limit"][0])
+                        except ValueError:
+                            pass
+                    self._send(200, daemon.dispatch_command(led_cmd))
                 elif p == "/omnivision":
                     qs = urllib.parse.parse_qs(query)
                     raw_lim = (qs.get("limit") or ["5"])[0]
@@ -1880,6 +2095,12 @@ class AwdiveDaemon:
                     data["action"] = "swarm"
                 elif p == "instant":
                     data["action"] = "instant"
+                elif p in ("context/pin", "context-pin"):
+                    data["action"] = "context_pin"
+                elif p in ("context/reset", "context-reset"):
+                    data["action"] = "context_reset"
+                elif p == "rollback":
+                    data["action"] = "rollback"
                 elif p == "voice/stop":
                     data["action"] = "voice_stop"
                 elif p == "background":

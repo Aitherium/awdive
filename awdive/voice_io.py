@@ -396,6 +396,8 @@ class VoiceIO:
         self.default_partial_interval_s = max(0.15, float(partial_interval_s))
         self.ws_connect_timeout_s = max(0.1, float(ws_connect_timeout_s))
         self._ws_connector = ws_connector
+        self._mic_rt_dir: Optional[Path] = None
+        self._tier_home_dir: Optional[Path] = None
         self.last_stt_transport: str = "http"
         self._rec_proc: Optional[subprocess.Popen] = None
         self._tts_proc: Optional[subprocess.Popen] = None
@@ -456,7 +458,90 @@ class VoiceIO:
                 except Exception:
                     pass
 
-    def speak(self, text: str, *, enabled: bool = True) -> None:
+    def _mic_runtime_dir(self) -> Path:
+        if self._mic_rt_dir is not None:
+            return self._mic_rt_dir
+        raw = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+        return Path(raw)
+
+    def _acquire_mic_floor_lock(self, ttl_s: float = 20.0) -> None:
+        """Claim shared AitherOS mic-floor lock so fairy-voice yields during awdive capture."""
+        try:
+            rt = self._mic_runtime_dir()
+            rt.mkdir(parents=True, exist_ok=True)
+            now = time.time()
+            rec = {
+                "owner": "awdive",
+                "pid": os.getpid(),
+                "acquired_at": now,
+                "expires_at": now + max(5.0, float(ttl_s)),
+            }
+            lock_p = rt / "awnix-voice-mic-owner.json"
+            tmp_p = rt / f".awnix-voice-mic-owner.{os.getpid()}.tmp"
+            tmp_p.write_text(json.dumps(rec) + "\n", encoding="utf-8")
+            os.chmod(tmp_p, 0o600)
+            os.replace(tmp_p, lock_p)
+            (rt / "awnix-voice-room-active.ts").write_text(f"{now:.3f}\n", encoding="utf-8")
+        except Exception:
+            pass
+
+    def _release_mic_floor_lock(self) -> None:
+        """Release shared mic-floor lock if still held by awdive."""
+        try:
+            rt = self._mic_runtime_dir()
+            lock_p = rt / "awnix-voice-mic-owner.json"
+            if lock_p.is_file():
+                cur = json.loads(lock_p.read_text(encoding="utf-8", errors="replace"))
+                if isinstance(cur, dict) and str(cur.get("owner") or "") == "awdive":
+                    lock_p.unlink(missing_ok=True)
+                    (rt / "awnix-voice-room-active.ts").unlink(missing_ok=True)
+        except Exception:
+            pass
+
+    def _resolve_tier_tts_profile(self) -> Tuple[str, float]:
+        """Resolve (voice_id, speed) from active OS tier desktop.json when available."""
+        tier_defaults = {
+            "hearth": ("chatterbox:hearth", 0.96),
+            "aitheros": ("chatterbox:aither", 1.08),
+            "uprizeos": ("chatterbox:vera", 1.02),
+            "fairies": ("chatterbox:lyra", 1.04),
+        }
+        aliases = {
+            "home": "hearth",
+            "homeos": "hearth",
+            "hearth": "hearth",
+            "family": "hearth",
+            "aither": "aitheros",
+            "aitheros": "aitheros",
+            "pro": "aitheros",
+            "uprize": "uprizeos",
+            "uprizeos": "uprizeos",
+            "enterprise": "uprizeos",
+            "fairies": "fairies",
+            "hpc": "fairies",
+            "cluster": "fairies",
+        }
+        try:
+            h = self._tier_home_dir or Path.home()
+            for cand in (h / ".config" / "awnix" / "desktop.json", h / ".config" / "aither" / "desktop.json"):
+                if cand.is_file():
+                    doc = json.loads(cand.read_text(encoding="utf-8", errors="replace"))
+                    if isinstance(doc, dict) and doc.get("ui_shell"):
+                        tid = aliases.get(str(doc["ui_shell"]).strip().lower(), "aitheros")
+                        return tier_defaults[tid]
+        except Exception:
+            pass
+        return ("aither", 1.0)
+
+    def speak(
+        self,
+        text: str,
+        *,
+        enabled: bool = True,
+        voice: Optional[str] = None,
+        speed: Optional[float] = None,
+        exaggeration: Optional[float] = None,
+    ) -> None:
         if not enabled:
             return
         clean = " ".join(str(text or "").split()).strip()[:340]
@@ -466,15 +551,26 @@ class VoiceIO:
         with self._lock:
             gen = self._tts_gen
             self._speaking = True
+        tier_voice, tier_speed = self._resolve_tier_tts_profile()
+        eff_voice = str(voice or tier_voice or "aither")
+        eff_speed = max(0.5, min(2.0, float(speed if speed is not None else tier_speed)))
 
         def _worker() -> None:
             my_proc: Optional[subprocess.Popen] = None
             try:
                 # 1) Try local warm TTS endpoint (:10004/v1/audio/speech -> pw-play)
                 try:
+                    tts_body: Dict[str, Any] = {
+                        "model": "tts-1",
+                        "voice": eff_voice,
+                        "speed": eff_speed,
+                        "input": clean,
+                    }
+                    if exaggeration is not None:
+                        tts_body["exaggeration"] = float(exaggeration)
                     req = urllib.request.Request(
                         self.tts_url,
-                        data=json.dumps({"model": "tts-1", "voice": "aither", "input": clean}).encode("utf-8"),
+                        data=json.dumps(tts_body).encode("utf-8"),
                         headers={"Content-Type": "application/json"},
                         method="POST",
                     )
@@ -726,9 +822,12 @@ class VoiceIO:
                 partial_worker.start()
 
             proc: Optional[subprocess.Popen] = None
+            last_lock_refresh = 0.0
             try:
                 if _is_stale():
                     return
+                self._acquire_mic_floor_lock(ttl_s=max(12.0, float(max_duration_s) + 5.0))
+                last_lock_refresh = time.monotonic()
                 proc = subprocess.Popen(
                     [
                         "pw-record",
@@ -753,8 +852,12 @@ class VoiceIO:
 
                 assert proc.stdout is not None
                 while not self._stop_rec.is_set() and self._listen_gen == my_gen:
-                    if (time.monotonic() - t0) >= max_duration_s:
+                    now_loop = time.monotonic()
+                    if (now_loop - t0) >= max_duration_s:
                         break
+                    if (now_loop - last_lock_refresh) >= 4.0:
+                        self._acquire_mic_floor_lock(ttl_s=max(12.0, float(max_duration_s) + 5.0))
+                        last_lock_refresh = now_loop
                     data = self._read_pipe_chunk(proc.stdout, chunk_bytes, self._stop_rec, timeout_s=0.12)
                     if not data:
                         break
@@ -856,6 +959,7 @@ class VoiceIO:
                         proc.stdout.close()
                     except Exception:
                         pass
+                self._release_mic_floor_lock()
 
             # If user explicitly cancelled/stopped recording, skip Whisper transcription and ghost commands.
             cancelled = self._cancel_rec.is_set() or (self._listen_gen != my_gen)
@@ -926,6 +1030,7 @@ class VoiceIO:
                     p.stdout.close()
                 except Exception:
                     pass
+        self._release_mic_floor_lock()
 
     def start_barge_in_watch(
         self,

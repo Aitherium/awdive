@@ -599,4 +599,220 @@ def match_instant_command(
                 return _scroll_match(scaled, f"instant scroll a little more ({scaled:g})")
             return _scroll_match(prev_dy, f"instant repeat scroll ({prev_dy:g})")
 
+    # 13. Unified Tier-0 OS Configuration & Control commands (<5ms, zero-LLM)
+    os_match = match_os_control_command(text)
+    if os_match is not None:
+        return os_match
+
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Tier-0 OS Control Grammar (bridges to awnix_os_control with standalone fallback)
+# ---------------------------------------------------------------------------
+
+_OS_WAKE_PREFIX = re.compile(
+    r"^\s*(?:(?:hey|hi|ok(?:ay)?|yo)\s+)?(?:aither|aether|awdive|fairy|vera|lyra)\b[\s,.:;-]*",
+    re.I,
+)
+_OS_POLITE = re.compile(
+    r"^(?:please\s+|can\s+you\s+(?:please\s+)?|could\s+you\s+(?:please\s+)?|just\s+|go\s+ahead\s+and\s+)+",
+    re.I,
+)
+_OS_MULTI_CLAUSE = re.compile(r"\b(?:because|however|explain|summarize|write\s+a|tell\s+me\s+about)\b", re.I)
+
+_OS_TIER_MAP: Dict[str, str] = {
+    "homeos": "hearth",
+    "home os": "hearth",
+    "home": "hearth",
+    "hearth": "hearth",
+    "family": "hearth",
+    "aitheros": "aitheros",
+    "aither os": "aitheros",
+    "aither": "aitheros",
+    "pro": "aitheros",
+    "workstation": "aitheros",
+    "uprizeos": "uprizeos",
+    "uprize os": "uprizeos",
+    "uprize": "uprizeos",
+    "uprise": "uprizeos",
+    "enterprise": "uprizeos",
+    "spatial": "uprizeos",
+    "fairies": "fairies",
+    "fairiesos": "fairies",
+    "fairies os": "fairies",
+    "hpc": "fairies",
+    "cluster": "fairies",
+}
+
+
+def _os_match(control_id: str, params: Dict[str, Any], utterance: str, summary: str) -> InstantMatch:
+    return InstantMatch(
+        actions=[
+            {
+                "type": "os_control",
+                "control_id": control_id,
+                "params": params,
+                "utterance": utterance,
+            }
+        ],
+        summary=summary,
+        is_scroll=False,
+        scroll_dy=0.0,
+    )
+
+
+def match_os_control_command(text: str) -> Optional[InstantMatch]:
+    """Match deterministic OS settings/hardware/tier/power/privacy voice commands (<1ms)."""
+    raw = " ".join((text or "").strip().split())
+    if not raw or len(raw) > 160 or _OS_MULTI_CLAUSE.search(raw):
+        return None
+    s = _OS_WAKE_PREFIX.sub("", raw).strip()
+    s = _OS_POLITE.sub("", s).strip()
+    s = re.sub(r"[\s,]+please[.!?]*$", "", s, flags=re.I).strip()
+    low = s.rstrip(".!?").strip().lower()
+    if not low:
+        return None
+
+    # Undo last OS control
+    if re.match(r"^(?:undo(?:\s+(?:that|last(?:\s+(?:setting|change|os\s+control))?))?|revert\s+(?:that|last\s+setting))$", low):
+        return _os_match("os.undo", {}, raw, "instant os_control os.undo")
+
+    # OS tier switching (HomeOS / AitherOS / UprizeOS / FAIRIES)
+    m_tier = re.match(
+        r"^(?:switch|change|go|move|enter|open)\s+(?:to\s+)?(?:the\s+)?"
+        r"(home\s*os|home|hearth|family|aither\s*os|aither|pro|workstation|"
+        r"uprize\s*os|uprize|uprise|enterprise|spatial|fairies\s*os|fairies|hpc|cluster)"
+        r"(?:\s+(?:mode|tier|shell|desktop|os))?$",
+        low,
+    )
+    if m_tier:
+        tgt = _OS_TIER_MAP.get(re.sub(r"\s+", " ", m_tier.group(1).strip()))
+        if tgt:
+            return _os_match("shell.switch", {"tier": tgt}, raw, f"instant os_control shell.switch ({tgt})")
+
+    # Audio volume / mute / mic
+    m_vol_set = re.match(
+        r"^(?:set|change|put)\s+(?:the\s+)?volume\s+(?:to\s+)?(\d{1,3})\s*%?(?:\s+percent)?$|^volume\s+(?:to\s+)?(\d{1,3})\s*%?$",
+        low,
+    )
+    if m_vol_set:
+        pct = max(0, min(150, int(m_vol_set.group(1) or m_vol_set.group(2))))
+        return _os_match("audio.volume.set", {"percent": pct}, raw, f"instant os_control audio.volume.set ({pct}%)")
+
+    m_vol_step = re.match(
+        r"^(?:turn\s+(?:the\s+)?volume\s+(up|down)|volume\s+(up|down)|(louder|quieter|softer|raise\s+volume|lower\s+volume))"
+        r"(?:\s+(?:by\s+)?(\d{1,2})\s*%?)?$",
+        low,
+    )
+    if m_vol_step:
+        tok = m_vol_step.group(1) or m_vol_step.group(2) or m_vol_step.group(3) or ""
+        step = int(m_vol_step.group(4)) if m_vol_step.group(4) else 10
+        delta = step if tok in ("up", "louder", "raise volume") else -step
+        return _os_match("audio.volume.step", {"delta": delta}, raw, f"instant os_control audio.volume.step ({delta:+d}%)")
+
+    if re.match(r"^(?:mute(?:\s+(?:the\s+)?(?:audio|sound|volume|speakers?))?|silence\s+audio)$", low):
+        return _os_match("audio.volume.mute", {"muted": True}, raw, "instant os_control audio.volume.mute (on)")
+    if re.match(r"^(?:unmute(?:\s+(?:the\s+)?(?:audio|sound|volume|speakers?))?|restore\s+sound)$", low):
+        return _os_match("audio.volume.mute", {"muted": False}, raw, "instant os_control audio.volume.mute (off)")
+    if re.match(r"^(?:mute\s+(?:the\s+|my\s+)?mic(?:rophone)?|mic(?:rophone)?\s+mute|turn\s+off\s+(?:the\s+|my\s+)?mic(?:rophone)?)$", low):
+        return _os_match("audio.mic.mute", {"muted": True}, raw, "instant os_control audio.mic.mute (on)")
+    if re.match(r"^(?:unmute\s+(?:the\s+|my\s+)?mic(?:rophone)?|turn\s+on\s+(?:the\s+|my\s+)?mic(?:rophone)?)$", low):
+        return _os_match("audio.mic.mute", {"muted": False}, raw, "instant os_control audio.mic.mute (off)")
+
+    # Display brightness / night light / theme / XR
+    m_br_set = re.match(
+        r"^(?:set|change)\s+(?:the\s+)?(?:screen\s+)?brightness\s+(?:to\s+)?(\d{1,3})\s*%?(?:\s+percent)?$|^brightness\s+(?:to\s+)?(\d{1,3})\s*%?$",
+        low,
+    )
+    if m_br_set:
+        pct = max(5, min(100, int(m_br_set.group(1) or m_br_set.group(2))))
+        return _os_match("display.brightness.set", {"percent": pct}, raw, f"instant os_control display.brightness.set ({pct}%)")
+
+    m_br_step = re.match(
+        r"^(?:(dim|darken|lower)\s+(?:the\s+)?(?:screen|display|brightness)|"
+        r"(brighten|raise|increase)\s+(?:the\s+)?(?:screen|display|brightness)|"
+        r"brightness\s+(up|down))(?:\s+(?:by\s+)?(\d{1,2})\s*%?)?$",
+        low,
+    )
+    if m_br_step:
+        step = int(m_br_step.group(4)) if m_br_step.group(4) else 15
+        is_up = bool(m_br_step.group(2)) or (m_br_step.group(3) == "up")
+        delta = step if is_up else -step
+        return _os_match("display.brightness.step", {"delta": delta}, raw, f"instant os_control display.brightness.step ({delta:+d}%)")
+
+    m_nl = re.match(
+        r"^(?:(turn\s+on|enable|activate|start)|(turn\s+off|disable|deactivate|stop)|(toggle))\s+(?:the\s+)?(?:night\s*light|warm\s+screen|blue\s+light\s+filter)$|"
+        r"^(?:night\s*light)\s+(on|off|toggle)$",
+        low,
+    )
+    if m_nl:
+        if m_nl.group(1) or m_nl.group(4) == "on":
+            return _os_match("display.nightlight.set", {"enabled": True}, raw, "instant os_control display.nightlight.set (on)")
+        if m_nl.group(2) or m_nl.group(4) == "off":
+            return _os_match("display.nightlight.set", {"enabled": False}, raw, "instant os_control display.nightlight.set (off)")
+        return _os_match("display.nightlight.set", {"toggle": True}, raw, "instant os_control display.nightlight.set (toggle)")
+
+    # Calm / DND / Privacy local-only
+    m_calm = re.match(
+        r"^(?:(turn\s+on|enable|enter|start)|(turn\s+off|disable|exit|stop))\s+calm(?:\s+mode)?$|"
+        r"^calm(?:\s+mode)?\s+(on|off)$",
+        low,
+    )
+    if m_calm:
+        en = bool(m_calm.group(1) or m_calm.group(3) == "on")
+        return _os_match("power.calm.set", {"enabled": en}, raw, f"instant os_control power.calm.set ({'on' if en else 'off'})")
+
+    m_dnd = re.match(
+        r"^(?:(turn\s+on|enable|start)|(turn\s+off|disable|stop))\s+(?:do\s+not\s+disturb|dnd)$|"
+        r"^(?:do\s+not\s+disturb|dnd)\s+(on|off)$",
+        low,
+    )
+    if m_dnd:
+        en = bool(m_dnd.group(1) or m_dnd.group(3) == "on")
+        return _os_match("power.dnd.set", {"enabled": en}, raw, f"instant os_control power.dnd.set ({'on' if en else 'off'})")
+
+    m_priv = re.match(
+        r"^(?:(turn\s+on|enable|activate)|(turn\s+off|disable|deactivate))\s+(?:local[- ]only|offline|private)(?:\s+mode)?$|"
+        r"^(?:local[- ]only|offline)\s+mode\s+(on|off)$",
+        low,
+    )
+    if m_priv:
+        en = bool(m_priv.group(1) or m_priv.group(3) == "on")
+        return _os_match("privacy.local_only.set", {"enabled": en}, raw, f"instant os_control privacy.local_only.set ({'on' if en else 'off'})")
+
+    # Connectivity: Wi-Fi & Bluetooth
+    m_wifi = re.match(
+        r"^(?:(turn\s+on|enable)|(turn\s+off|disable))\s+(?:the\s+)?wi[- ]?fi$|^wi[- ]?fi\s+(on|off)$",
+        low,
+    )
+    if m_wifi:
+        en = bool(m_wifi.group(1) or m_wifi.group(3) == "on")
+        return _os_match("net.wifi.set", {"enabled": en}, raw, f"instant os_control net.wifi.set ({'on' if en else 'off'})")
+
+    m_bt = re.match(
+        r"^(?:(turn\s+on|enable)|(turn\s+off|disable))\s+(?:the\s+)?bluetooth$|^bluetooth\s+(on|off)$",
+        low,
+    )
+    if m_bt:
+        en = bool(m_bt.group(1) or m_bt.group(3) == "on")
+        return _os_match("net.bluetooth.set", {"enabled": en}, raw, f"instant os_control net.bluetooth.set ({'on' if en else 'off'})")
+
+    # Power (lock / sleep / reboot / shutdown)
+    if re.match(r"^lock(?:\s+(?:the\s+)?(?:screen|computer|workstation|desktop))$", low):
+        return _os_match("power.lock", {}, raw, "instant os_control power.lock")
+    if re.match(r"^(?:sleep|suspend)(?:\s+(?:the\s+)?(?:computer|system|laptop|workstation))?$|^put\s+(?:the\s+)?(?:computer|system)\s+to\s+sleep$", low):
+        return _os_match("power.sleep", {}, raw, "instant os_control power.sleep")
+    if re.match(r"^(?:reboot|restart)\s+(?:the\s+)?(?:computer|system|machine|laptop|pc)$|^reboot$", low):
+        return _os_match("power.reboot", {}, raw, "instant os_control power.reboot")
+    if re.match(r"^(?:shut\s*down|power\s*off)\s+(?:the\s+)?(?:computer|system|machine|laptop|pc)$", low):
+        return _os_match("power.poweroff", {}, raw, "instant os_control power.poweroff")
+
+    # Services (restart / stop / start)
+    m_svc = re.match(r"^(restart|stop|start)\s+(?:the\s+)?([a-z0-9._ -]{2,32}?)\s+service$", low)
+    if m_svc:
+        verb_s, svc_name = m_svc.group(1), m_svc.group(2).strip()
+        cid_s = f"service.{verb_s}"
+        return _os_match(cid_s, {"service": svc_name}, raw, f"instant os_control {cid_s} ({svc_name})")
+
     return None
