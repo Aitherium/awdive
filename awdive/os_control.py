@@ -170,6 +170,125 @@ def _normalize_shell_for_files(raw: str) -> Tuple[str, str]:
     return (shell, canon)
 
 
+def format_os_tier_label(tier: Any) -> str:
+    """Return the canonical human-readable OS tier name (strict Aither spelling)."""
+    canon = model_router.normalize_os_tier(str(tier or "aitheros"))
+    return {
+        "homeos": "HomeOS",
+        "aitheros": "AitherOS",
+        "uprizeos": "UprizeOS",
+        "fairies": "FAIRIES",
+    }.get(canon, "AitherOS")
+
+
+def describe_os_control(control_id: str, params: Optional[Mapping[str, Any]] = None) -> str:
+    """Return a crisp plain-English action summary for HUD cards and spoken feedback."""
+    cid = str(control_id or "").strip().lower()
+    p = dict(params or {})
+
+    if cid == "power.lock":
+        return "Lock the screen"
+    if cid == "power.sleep":
+        return "Put this computer to sleep"
+    if cid == "power.reboot":
+        return "Restart this computer"
+    if cid == "power.poweroff":
+        return "Shut down this computer"
+    if cid == "power.calm.set":
+        if p.get("toggle") and "enabled" not in p:
+            return "Toggle Calm Mode"
+        return "Enable Calm Mode" if bool(p.get("enabled", True)) else "Disable Calm Mode"
+    if cid == "power.dnd.set":
+        if p.get("toggle") and "enabled" not in p:
+            return "Toggle Do Not Disturb"
+        return "Enable Do Not Disturb" if bool(p.get("enabled", True)) else "Disable Do Not Disturb"
+    if cid == "power.gpu_posture.set":
+        posture = str(p.get("posture") or "default").strip()
+        return f"Switch GPU posture to {posture}"
+    if cid == "privacy.local_only.set":
+        if p.get("toggle") and "enabled" not in p:
+            return "Toggle Local-Only privacy mode"
+        return "Enable Local-Only privacy mode" if bool(p.get("enabled", True)) else "Disable Local-Only privacy mode"
+    if cid == "net.wifi.set":
+        return "Turn on Wi-Fi" if bool(p.get("enabled", True)) else "Turn off Wi-Fi"
+    if cid == "net.bluetooth.set":
+        return "Turn on Bluetooth" if bool(p.get("enabled", True)) else "Turn off Bluetooth"
+    if cid == "net.firewall.set":
+        return "Enable firewall" if bool(p.get("enabled", True)) else "Disable firewall"
+    if cid == "net.mesh.set":
+        return "Connect AitherMesh" if bool(p.get("enabled", True)) else "Disconnect AitherMesh"
+    if cid in ("service.start", "service.stop", "service.restart"):
+        verb = cid.split(".", 1)[1].capitalize()
+        svc = str(p.get("service") or "service").strip()
+        return f"{verb} the {svc} service"
+    if cid == "account.tenant.switch":
+        tenant = str(p.get("tenant") or "account").strip()
+        return f"Switch workspace tenant to {tenant}"
+    if cid == "audio.volume.set":
+        return f"Set volume to {p.get('percent', 50)}%"
+    if cid == "audio.volume.step":
+        delta = int(p.get("delta", 10))
+        return f"{'Raise' if delta >= 0 else 'Lower'} volume by {abs(delta)}%"
+    if cid == "audio.volume.mute":
+        if p.get("toggle") and "muted" not in p:
+            return "Toggle audio mute"
+        return "Mute audio" if bool(p.get("muted", True)) else "Unmute audio"
+    if cid == "audio.mic.mute":
+        if p.get("toggle") and "muted" not in p:
+            return "Toggle microphone mute"
+        return "Mute microphone" if bool(p.get("muted", True)) else "Unmute microphone"
+    if cid == "audio.tts.stop":
+        return "Silence voice playback"
+    if cid == "display.brightness.set":
+        return f"Set screen brightness to {p.get('percent', 70)}%"
+    if cid == "display.brightness.step":
+        delta = int(p.get("delta", 15))
+        return f"{'Brighten' if delta >= 0 else 'Dim'} screen by {abs(delta)}%"
+    if cid == "display.nightlight.set":
+        if p.get("toggle") and "enabled" not in p:
+            return "Toggle Night Light"
+        return "Enable Night Light" if bool(p.get("enabled", True)) else "Disable Night Light"
+    if cid == "shell.switch":
+        return f"Switch to {format_os_tier_label(p.get('tier') or 'aitheros')}"
+    if cid == "shell.layout.set":
+        lm = str(p.get("layout_mode") or "command").strip().lower()
+        return "Enter Zen layout" if lm in ("minimal", "zen") else "Enter Command layout"
+    if cid == "shell.theme.set":
+        th = str(p.get("theme") or "AitherOS").strip()
+        return f"Switch theme to {th}"
+    if cid == "workspace.switch":
+        if p.get("workspace") is not None:
+            return f"Switch to workspace {p['workspace']}"
+        delta = int(p.get("delta", 1))
+        return "Switch to next workspace" if delta >= 0 else "Switch to previous workspace"
+    if cid == "agent.pause":
+        return "Pause Aither awdive"
+    if cid == "agent.resume":
+        return "Resume Aither awdive"
+    if cid == "agent.stop":
+        return "Stop Aither awdive"
+    if cid == "context.pin":
+        return "Clear context pin" if p.get("clear") else "Pin context to active window"
+    if cid == "context.reset":
+        return "Reset session context"
+    if cid == "context.show":
+        return "Show active context"
+    if cid == "control_center.show":
+        tab = str(p.get("tab") or "").strip()
+        return f"Open Control Center ({tab.replace('_', ' ').title()})" if tab else "Open Control Center"
+    if cid == "control_center.hide":
+        return "Close Control Center"
+    if cid == "os.undo":
+        return "Undo last OS setting"
+    if cid.startswith("hotbar."):
+        return "Update Action Bar"
+    if cid.startswith("model."):
+        tgt = str(p.get("target") or "").strip()
+        return f"Switch model route to {tgt}" if tgt else "Show active model route"
+    pretty = cid.replace(".", " ").replace("_", " ").strip()
+    return pretty.capitalize() if pretty else "Run OS setting"
+
+
 def _record_receipt(receipt: Dict[str, Any]) -> None:
     with _RECEIPT_LOCK:
         _RECEIPT_RING.append(dict(receipt))
@@ -515,7 +634,7 @@ def _default_transport(
                     "verified_state": body_os,
                     "read_back_match": False,
                     "error": str(body_os.get("error") or "os/control rejected"),
-                    "spoken_reply": f"Failed to update {cid}.",
+                    "spoken_reply": f"Could not {describe_os_control(cid, params).lower()}.",
                 }
             _, st_code, st_body, _ = _http_json("GET", f"{base}/os/state")
             has_http_rb = bool(200 <= st_code < 300 and isinstance(st_body, dict))
@@ -529,12 +648,17 @@ def _default_transport(
             )
             if match and daemon is not None and callable(getattr(daemon, "_reload_os_theme", None)):
                 daemon._reload_os_theme()
+            human_desc = describe_os_control(cid, params)
             return {
                 "applied": True,
                 "transport": "aither-desktop:/os/control",
                 "verified_state": rb_state,
                 "read_back_match": match,
-                "spoken_reply": "Switched shell setting." if match else f"Shell setting read-back mismatch for {cid}.",
+                "spoken_reply": (
+                    f"{human_desc} applied."
+                    if match
+                    else f"{human_desc} could not be verified."
+                ),
             }
 
         # Fallback: `:47936/{stage,config,theme}` + `~/.aither/os-tier.json` & `~/.config/aither/desktop.json`
@@ -556,7 +680,7 @@ def _default_transport(
                 "verified_state": {"os_tier": rb_tier, "ui_shell": shell_val},
                 "read_back_match": rb_tier == canon_tier,
                 "undo_action": {"control_id": "shell.switch", "params": {"tier": prev_tier}},
-                "spoken_reply": f"Switched to {canon_tier}.",
+                "spoken_reply": f"Switched to {format_os_tier_label(canon_tier)}.",
             }
         if cid == "shell.layout.set":
             lm = str(params.get("layout_mode") or "command")
@@ -664,7 +788,10 @@ def _default_transport(
             }
 
         if cid in ("audio.volume.mute", "audio.mic.mute"):
-            muted = bool(params.get("muted", True))
+            if params.get("toggle") and "muted" not in params:
+                muted = not bool(pre_state.get("muted", False))
+            else:
+                muted = bool(params.get("muted", True))
             ok_set, _, err_set = _run_cmd(["wpctl", "set-mute", target, "1" if muted else "0"])
             ok_rb, out_rb, err_rb = _run_cmd(["wpctl", "get-volume", target])
             rb = _parse_wpctl_volume(out_rb) if ok_rb else {}
@@ -677,6 +804,22 @@ def _default_transport(
                 "undo_action": {"control_id": cid, "params": {"muted": not muted}},
                 "spoken_reply": f"{label} {'muted' if muted else 'unmuted'}.",
                 **({"error": err_set or err_rb} if not ok_set else {}),
+            }
+
+        if cid == "audio.tts.stop":
+            voice_obj = getattr(daemon, "voice", None) if daemon is not None else None
+            stop_sp = getattr(voice_obj, "stop_speaking", None) if voice_obj is not None else None
+            if callable(stop_sp):
+                try:
+                    stop_sp()
+                except Exception:
+                    pass
+            return {
+                "applied": True,
+                "transport": "voice_io",
+                "verified_state": {"speaking": False},
+                "read_back_match": True,
+                "spoken_reply": "",
             }
 
     # 7. Display (`display.*`)
@@ -745,12 +888,22 @@ def _default_transport(
                 pre_state=pre_state,
                 has_http_rb=has_http_rb,
             )
+            friendly_lbl = {
+                "power.calm.set": "Calm Mode",
+                "power.dnd.set": "Do Not Disturb",
+                "privacy.local_only.set": "Local-Only privacy mode",
+                "display.nightlight.set": "Night Light",
+            }.get(cid, describe_os_control(cid, params))
             return {
                 "applied": True,
                 "transport": "aither-desktop:/os/control",
                 "verified_state": rb_state,
                 "read_back_match": match,
-                "spoken_reply": f"Updated {cid.replace('.', ' ')}." if match else f"Read-back mismatch for {cid.replace('.', ' ')}.",
+                "spoken_reply": (
+                    f"{friendly_lbl} updated."
+                    if match
+                    else f"{friendly_lbl} state could not be verified."
+                ),
             }
         sf = _state_fallback_path()
         st = _read_json_file(sf)
@@ -765,13 +918,19 @@ def _default_transport(
         rb = _read_json_file(sf)
         if cid == "privacy.local_only.set" and daemon is not None and callable(getattr(daemon, "_handle_settings_change", None)):
             daemon._handle_settings_change({"local_only": val})
+        friendly_lbl = {
+            "power.calm.set": "Calm Mode",
+            "power.dnd.set": "Do Not Disturb",
+            "privacy.local_only.set": "Local-Only privacy mode",
+            "display.nightlight.set": "Night Light",
+        }.get(cid, cid.split(".")[1].replace("_", " ").title())
         return {
             "applied": True,
             "transport": "os-control-state-store",
             "verified_state": {cid: rb.get(cid)},
             "read_back_match": rb.get(cid) is val,
             "undo_action": {"control_id": cid, "params": {"enabled": prev_val}},
-            "spoken_reply": f"{cid.split('.')[1].replace('_', ' ').title()} {'enabled' if val else 'disabled'}.",
+            "spoken_reply": f"{friendly_lbl} {'enabled' if val else 'disabled'}.",
         }
 
     # 9. Connectivity (`net.wifi.set`, `net.bluetooth.set`)
@@ -805,7 +964,145 @@ def _default_transport(
             **({"error": err_set} if not ok_set else {}),
         }
 
-    # 10. Power & Services (`power.*`, `service.*`)
+    # 10. Workspace & Agent Lifecycle (`workspace.switch`, `agent.*`)
+    if cid == "workspace.switch":
+        prev_ws: Optional[int] = None
+        ok_pre, out_pre, _ = _run_cmd(["hyprctl", "-j", "activeworkspace"])
+        if ok_pre and out_pre:
+            try:
+                pre_doc = json.loads(out_pre)
+                if isinstance(pre_doc, dict) and isinstance(pre_doc.get("id"), int):
+                    prev_ws = int(pre_doc["id"])
+            except ValueError:
+                prev_ws = None
+
+        target_ws = params.get("workspace")
+        if target_ws is not None and str(target_ws).strip().isdigit():
+            ws_arg = str(int(str(target_ws).strip()))
+            ok_sw, _, err_sw = _run_cmd(["hyprctl", "dispatch", "workspace", ws_arg])
+            ok_rb, out_rb, _ = _run_cmd(["hyprctl", "-j", "activeworkspace"])
+            got_ws: Optional[int] = None
+            if ok_rb and out_rb:
+                try:
+                    rb_doc = json.loads(out_rb)
+                    if isinstance(rb_doc, dict) and isinstance(rb_doc.get("id"), int):
+                        got_ws = int(rb_doc["id"])
+                except ValueError:
+                    got_ws = None
+            match = bool(ok_sw and (got_ws == int(ws_arg) if got_ws is not None else True))
+            return {
+                "applied": bool(ok_sw),
+                "transport": "hyprctl",
+                "verified_state": {"workspace": got_ws if got_ws is not None else int(ws_arg)},
+                "read_back_match": match,
+                **(
+                    {"undo_action": {"control_id": "workspace.switch", "params": {"workspace": prev_ws}}}
+                    if prev_ws is not None and prev_ws != int(ws_arg)
+                    else {}
+                ),
+                "spoken_reply": f"Switched to workspace {got_ws if got_ws is not None else ws_arg}." if ok_sw else "Unable to switch workspace.",
+                **({"error": err_sw} if not ok_sw else {}),
+            }
+
+        delta = int(params.get("delta", 1))
+        rel_arg = "e+1" if delta >= 0 else "e-1"
+        ok_sw, _, err_sw = _run_cmd(["hyprctl", "dispatch", "workspace", rel_arg])
+        if not ok_sw:
+            fallback_arg = "+1" if delta >= 0 else "-1"
+            ok_sw, _, err_sw = _run_cmd(["hyprctl", "dispatch", "workspace", fallback_arg])
+        ok_rb, out_rb, _ = _run_cmd(["hyprctl", "-j", "activeworkspace"])
+        got_ws = None
+        if ok_rb and out_rb:
+            try:
+                rb_doc = json.loads(out_rb)
+                if isinstance(rb_doc, dict) and isinstance(rb_doc.get("id"), int):
+                    got_ws = int(rb_doc["id"])
+            except ValueError:
+                got_ws = None
+        return {
+            "applied": bool(ok_sw),
+            "transport": "hyprctl",
+            "verified_state": {"workspace": got_ws, "delta": delta},
+            "read_back_match": bool(ok_sw),
+            **(
+                {"undo_action": {"control_id": "workspace.switch", "params": {"workspace": prev_ws}}}
+                if prev_ws is not None and (got_ws is None or got_ws != prev_ws)
+                else {}
+            ),
+            "spoken_reply": (
+                f"Switched to workspace {got_ws}."
+                if (ok_sw and got_ws is not None)
+                else ("Switched to next workspace." if delta >= 0 else "Switched to previous workspace.")
+            ),
+            **({"error": err_sw} if not ok_sw else {}),
+        }
+
+    if cid == "agent.pause":
+        if daemon is not None and callable(getattr(daemon, "_handle_pause", None)):
+            daemon._handle_pause("Paused by user")
+            return {
+                "applied": True,
+                "transport": "awdive-daemon",
+                "verified_state": {"paused": True},
+                "read_back_match": True,
+                "undo_action": {"control_id": "agent.resume", "params": {}},
+                "spoken_reply": "Paused.",
+            }
+        if engine is not None and callable(getattr(engine, "pause_for_takeover", None)):
+            engine.pause_for_takeover("Paused by user")
+            return {
+                "applied": True,
+                "transport": "awdive-engine",
+                "verified_state": {"paused": True},
+                "read_back_match": True,
+                "undo_action": {"control_id": "agent.resume", "params": {}},
+                "spoken_reply": "Paused.",
+            }
+        return {"applied": False, "transport": "awdive-agent", "verified_state": {}, "read_back_match": False, "error": "agent unavailable"}
+
+    if cid == "agent.resume":
+        if daemon is not None and callable(getattr(daemon, "_handle_resume", None)):
+            daemon._handle_resume()
+            return {
+                "applied": True,
+                "transport": "awdive-daemon",
+                "verified_state": {"paused": False},
+                "read_back_match": True,
+                "spoken_reply": "Resuming.",
+            }
+        if engine is not None and callable(getattr(engine, "resume_after_takeover", None)):
+            engine.resume_after_takeover()
+            return {
+                "applied": True,
+                "transport": "awdive-engine",
+                "verified_state": {"paused": False},
+                "read_back_match": True,
+                "spoken_reply": "Resuming.",
+            }
+        return {"applied": False, "transport": "awdive-agent", "verified_state": {}, "read_back_match": False, "error": "agent unavailable"}
+
+    if cid == "agent.stop":
+        if daemon is not None and callable(getattr(daemon, "_handle_stop", None)):
+            daemon._handle_stop(reason="Stopped by user")
+            return {
+                "applied": True,
+                "transport": "awdive-daemon",
+                "verified_state": {"active": False},
+                "read_back_match": True,
+                "spoken_reply": "Stopped.",
+            }
+        if engine is not None and callable(getattr(engine, "stop", None)):
+            engine.stop(reason="Stopped by user")
+            return {
+                "applied": True,
+                "transport": "awdive-engine",
+                "verified_state": {"active": False},
+                "read_back_match": True,
+                "spoken_reply": "Stopped.",
+            }
+        return {"applied": False, "transport": "awdive-agent", "verified_state": {}, "read_back_match": False, "error": "agent unavailable"}
+
+    # 11. Power & Services (`power.*`, `service.*`)
     if cid == "power.lock":
         ok_l, _, err_l = _run_cmd(["loginctl", "lock-session"])
         return {
@@ -899,12 +1196,15 @@ def execute_os_control(
     )
     receipt_id = f"rcpt-{secrets.token_hex(5)}"
 
+    human_action = describe_os_control(cid, p)
+    tier_label = format_os_tier_label(canon_tier)
+
     if verdict.decision != "allow":
         latency_ms = round((time.monotonic() - t0) * 1000.0, 2)
         spoken = (
-            f"Blocked in {canon_tier} mode: {verdict.reason}"
+            f"Not allowed in {tier_label}: {human_action} is restricted in this mode."
             if verdict.decision == "deny"
-            else f"Confirmation required for {cid}: {verdict.reason}"
+            else f"Confirm to {human_action[0].lower() + human_action[1:] if human_action else cid}?"
         )
         return {
             "ok": False,
@@ -915,6 +1215,7 @@ def execute_os_control(
             "decision": verdict.decision,
             "rule": verdict.rule,
             "reason": verdict.reason,
+            "action_summary": human_action,
             "needs_confirmation": verdict.decision == "confirm",
             "applied": False,
             "verified_state": {},
@@ -935,7 +1236,10 @@ def execute_os_control(
     applied = bool(tx.get("applied", False))
     read_back_match = bool(tx.get("read_back_match", False))
     verified_state = dict(tx.get("verified_state") or {}) if isinstance(tx.get("verified_state"), Mapping) else {}
-    spoken_reply = str(tx.get("spoken_reply") or (f"Done: {cid}." if applied else f"Failed: {cid}."))
+    if "spoken_reply" in tx and tx["spoken_reply"] is not None:
+        spoken_reply = str(tx["spoken_reply"])
+    else:
+        spoken_reply = f"{human_action} completed." if applied else f"Could not {human_action[0].lower() + human_action[1:] if human_action else cid}."
     latency_ms = round((time.monotonic() - t0) * 1000.0, 2)
 
     out: Dict[str, Any] = {
@@ -946,6 +1250,7 @@ def execute_os_control(
         "os_tier": canon_tier,
         "decision": "allow",
         "rule": verdict.rule,
+        "action_summary": human_action,
         "applied": applied,
         "transport": str(tx.get("transport") or ("executor" if callable(executor) else "default")),
         "verified_state": verified_state,
@@ -997,7 +1302,9 @@ def get_os_control_state(
 
 __all__ = [
     "OS_CONTROL_SCHEMA",
+    "describe_os_control",
     "execute_os_control",
+    "format_os_tier_label",
     "get_os_control_state",
     "latest_receipt",
     "parse_os_control",

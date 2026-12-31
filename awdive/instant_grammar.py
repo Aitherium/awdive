@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import math
 import re
+import shutil
 import time
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
@@ -38,7 +39,7 @@ _TASKY = re.compile(
 _ARTICLE = re.compile(r"^(a|an|the|my|some|this|that|new)\b", re.I)
 _OPEN_NAME = re.compile(r"^[\w .'+~/-]+$")
 _POLITE = re.compile(
-    r"^(?:please\s+|hey\s+awdive[,\s]+|awdive[,\s]+|can\s+you\s+|could\s+you\s+)+",
+    r"^(?:please\s+|(?:hey|hi|ok(?:ay)?|yo)\s+(?:awdive|aither|aether)[,\s]+|awdive[,\s]+|can\s+you\s+|could\s+you\s+|would\s+you\s+|just\s+)+",
     re.I,
 )
 _PLEASE_SUFFIX = re.compile(r"\splease[.!]*$", re.I)
@@ -101,6 +102,7 @@ _SHORTCUT_PHRASES: Dict[str, str] = {
     "reload": r"(?:reload|refresh)(?:\s+(?:the|this)\s+page)?",
     "new_tab": r"(?:open\s+)?(?:a\s+)?new\s+tab",
     "undo": r"undo(?:\s+(?:that|it|this))?",
+    "redo": r"redo(?:\s+(?:that|it|this))?",
 }
 _SHORTCUT = re.compile(
     "^(?:" + "|".join(f"(?P<{name}>{rx})" for name, rx in _SHORTCUT_PHRASES.items()) + ")$",
@@ -109,7 +111,7 @@ _SHORTCUT = re.compile(
 
 # Browser-only shortcuts: outside a browser (e.g., an IDE or terminal),
 # Ctrl+r / Alt+Left / Ctrl+t / Ctrl+f can trigger destructive or unintended
-# commands (Run, outdent, etc.). Undo is global.
+# commands (Run, outdent, etc.). Undo and redo are global.
 BROWSER_ONLY = frozenset({"find", "back", "forward", "reload", "new_tab"})
 
 _LINUX_SHORTCUT_COMBOS: Dict[str, str] = {
@@ -119,6 +121,7 @@ _LINUX_SHORTCUT_COMBOS: Dict[str, str] = {
     "reload": "Ctrl+r",
     "new_tab": "Ctrl+t",
     "undo": "Ctrl+z",
+    "redo": "Ctrl+Shift+z",
 }
 
 # Known browser classes / app names (lowercased, stripped of .exe / .desktop / reverse-DNS prefix).
@@ -261,6 +264,74 @@ _MULTIWORD_KEYS = re.compile(
 _GENERIC_OPEN_NOUNS = frozenset(
     {"tab", "window", "it", "this", "that", "up", "a new tab", "new tab"}
 )
+
+# Friendly everyday app names resolved to real installed Linux commands so
+# phrases like "open files", "open terminal", or "open browser" always work.
+FRIENDLY_APP_CANDIDATES: Dict[str, Tuple[str, ...]] = {
+    "files": ("awnix-strata-files", "thunar", "nautilus", "dolphin", "nemo", "pcmanfm"),
+    "file manager": ("awnix-strata-files", "thunar", "nautilus", "dolphin", "nemo", "pcmanfm"),
+    "file explorer": ("awnix-strata-files", "thunar", "nautilus", "dolphin", "nemo", "pcmanfm"),
+    "explorer": ("awnix-strata-files", "thunar", "nautilus", "dolphin", "nemo", "pcmanfm"),
+    "terminal": ("foot", "kitty", "alacritty", "ghostty", "wezterm", "gnome-terminal", "konsole", "xterm"),
+    "console": ("foot", "kitty", "alacritty", "ghostty", "wezterm", "gnome-terminal", "konsole", "xterm"),
+    "browser": ("awnix-browser", "chromium", "firefox", "google-chrome", "brave-browser", "zen-browser"),
+    "web browser": ("awnix-browser", "chromium", "firefox", "google-chrome", "brave-browser", "zen-browser"),
+    "calculator": ("gnome-calculator", "qalculate-gtk", "kcalc", "galculator"),
+    "calc": ("gnome-calculator", "qalculate-gtk", "kcalc", "galculator"),
+    "settings": ("awnix-settings", "gnome-control-center", "systemsettings"),
+    "system settings": ("awnix-settings", "gnome-control-center", "systemsettings"),
+    "preferences": ("awnix-settings", "gnome-control-center", "systemsettings"),
+    "editor": ("code", "zed", "gnome-text-editor", "mousepad", "kate"),
+    "text editor": ("gnome-text-editor", "mousepad", "kate", "code", "zed"),
+}
+
+_FRIENDLY_FOLDER_COMMANDS: Dict[str, str] = {
+    "home folder": "xdg-open ~",
+    "downloads": "xdg-open ~/Downloads",
+    "documents": "xdg-open ~/Documents",
+    "pictures": "xdg-open ~/Pictures",
+    "desktop": "xdg-open ~/Desktop",
+}
+
+_FRIENDLY_SETTINGS_TABS: Dict[str, str] = {
+    "wifi settings": "wifi",
+    "wi-fi settings": "wifi",
+    "network settings": "wifi",
+    "bluetooth settings": "bluetooth",
+    "audio settings": "audio",
+    "sound settings": "audio",
+    "display settings": "display",
+    "screen settings": "display",
+}
+
+_ORDINAL_WORDS: Dict[str, int] = {
+    "first": 1,
+    "second": 2,
+    "third": 3,
+    "fourth": 4,
+    "fifth": 5,
+    "sixth": 6,
+    "seventh": 7,
+    "eighth": 8,
+    "ninth": 9,
+    "tenth": 10,
+}
+
+
+def resolve_friendly_app_command(name: str) -> Optional[str]:
+    """Resolve an everyday app noun (e.g. 'files', 'terminal') to an installed launcher."""
+    low = " ".join((name or "").strip().lower().split())
+    if low in _FRIENDLY_FOLDER_COMMANDS:
+        return _FRIENDLY_FOLDER_COMMANDS[low]
+    candidates = FRIENDLY_APP_CANDIDATES.get(low)
+    if not candidates:
+        return None
+    for cand in candidates:
+        if shutil.which(cand):
+            return cand
+    if low in ("files", "file manager", "file explorer", "explorer"):
+        return "xdg-open ~"
+    return candidates[0]
 
 
 @dataclass(frozen=True)
@@ -470,9 +541,17 @@ def match_instant_command(
 
     # 3. `open <app>`
     if verb == "open" and rest:
-        name = re.sub(r"^(?:the|my)\s+", "", rest, flags=re.I).strip()
-        name = re.sub(r"\s+(?:app|application)$", "", name, flags=re.I).strip()
-        name = re.sub(r"\s+folder$", "", name, flags=re.I).strip()
+        raw_name = re.sub(r"^(?:the|my)\s+", "", rest, flags=re.I).strip()
+        raw_name = re.sub(r"\s+(?:app|application)$", "", raw_name, flags=re.I).strip()
+        if raw_name.lower() in _FRIENDLY_FOLDER_COMMANDS:
+            cmd_f = _FRIENDLY_FOLDER_COMMANDS[raw_name.lower()]
+            return InstantMatch(
+                actions=[{"type": "open_app", "command": cmd_f}],
+                summary=f"instant open: {raw_name} ({cmd_f})",
+                is_scroll=False,
+                scroll_dy=0.0,
+            )
+        name = re.sub(r"\s+folder$", "", raw_name, flags=re.I).strip()
         if name.lower().startswith("control center"):
             return match_os_control_command(text)
         os_open = match_os_control_command(text)
@@ -488,6 +567,18 @@ def match_instant_command(
             or name.lower() in _GENERIC_OPEN_NOUNS
         ):
             return None
+        low_name = " ".join(name.lower().split())
+        if low_name in _FRIENDLY_SETTINGS_TABS:
+            tab = _FRIENDLY_SETTINGS_TABS[low_name]
+            return _os_match("control_center.show", {"tab": tab}, raw_stripped, f"instant os_control control_center.show ({tab})")
+        friendly_cmd = resolve_friendly_app_command(low_name)
+        if friendly_cmd is not None:
+            return InstantMatch(
+                actions=[{"type": "open_app", "command": friendly_cmd}],
+                summary=f"instant open: {name} ({friendly_cmd})",
+                is_scroll=False,
+                scroll_dy=0.0,
+            )
         return InstantMatch(
             actions=[{"type": "open_app", "command": name}],
             summary=f"instant open: {name}",
@@ -679,6 +770,50 @@ def match_os_control_command(text: str) -> Optional[InstantMatch]:
     if not low:
         return None
 
+    # Agent lifecycle controls (pause / resume / stop)
+    if re.match(
+        r"^(?:pause(?:\s+(?:awdive|aither|agent|diving|this|now))?|hold\s+on|take\s+over|let\s+me\s+take\s+over)$",
+        low,
+    ):
+        return _os_match("agent.pause", {}, raw, "instant os_control agent.pause")
+    if re.match(
+        r"^(?:resume(?:\s+(?:awdive|aither|agent|diving|now))?|unpause|continue(?:\s+(?:awdive|diving))?)$",
+        low,
+    ):
+        return _os_match("agent.resume", {}, raw, "instant os_control agent.resume")
+    if re.match(
+        r"^(?:stop(?:\s+(?:awdive|aither|agent|diving|now))?|abort(?:\s+(?:awdive|task|run))?)$",
+        low,
+    ):
+        return _os_match("agent.stop", {}, raw, "instant os_control agent.stop")
+
+    # Workspace switching ("switch workspace", "next workspace", "workspace 2", "go to workspace three")
+    m_ws_num = re.match(
+        r"^(?:(?:switch|go|move|jump)\s+(?:to\s+)?(?:the\s+)?)?"
+        r"(?:workspace\s+(?:number\s+)?(\d{1,2}|one|two|three|four|five|six|seven|eight|nine|ten)|"
+        r"(first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth)\s+workspace)$",
+        low,
+    )
+    if m_ws_num:
+        tok = (m_ws_num.group(1) or m_ws_num.group(2) or "").lower()
+        ws_id = _NUM_WORDS.get(tok) or _ORDINAL_WORDS.get(tok) or (int(tok) if tok.isdigit() else 0)
+        if 1 <= ws_id <= 10:
+            return _os_match("workspace.switch", {"workspace": ws_id}, raw, f"instant os_control workspace.switch ({ws_id})")
+
+    m_ws_rel = re.match(
+        r"^(?:(?:switch|go|move|cycle)\s+(?:to\s+)?(?:the\s+)?)?"
+        r"(?:(next|right|forward)\s+workspaces?|(prev(?:ious)?|left|last|back)\s+workspaces?|"
+        r"workspace\s+(next|right|prev(?:ious)?|left)|"
+        r"(?:switch|next|change)\s+workspaces?)$",
+        low,
+    )
+    if m_ws_rel:
+        is_prev = bool(m_ws_rel.group(2)) or (
+            bool(m_ws_rel.group(3)) and m_ws_rel.group(3) in ("prev", "previous", "left")
+        )
+        delta = -1 if is_prev else 1
+        return _os_match("workspace.switch", {"delta": delta}, raw, f"instant os_control workspace.switch ({delta:+d})")
+
     # Undo last OS control
     if re.match(r"^(?:undo(?:\s+(?:that|last(?:\s+(?:setting|change|os\s+control))?))?|revert\s+(?:that|last\s+setting))$", low):
         return _os_match("os.undo", {}, raw, "instant os_control os.undo")
@@ -696,7 +831,10 @@ def match_os_control_command(text: str) -> Optional[InstantMatch]:
         if tgt:
             return _os_match("shell.switch", {"tier": tgt}, raw, f"instant os_control shell.switch ({tgt})")
 
-    # Audio volume / mute / mic
+    # Audio volume / mute / mic / TTS silence
+    if re.match(r"^(?:stop\s+talking|be\s+quiet|quiet|shush|silence\s+voice)$", low):
+        return _os_match("audio.tts.stop", {}, raw, "instant os_control audio.tts.stop")
+
     m_vol_set = re.match(
         r"^(?:set|change|put)\s+(?:the\s+)?volume\s+(?:to\s+)?(\d{1,3})\s*%?(?:\s+percent)?$|^volume\s+(?:to\s+)?(\d{1,3})\s*%?$",
         low,
@@ -706,23 +844,54 @@ def match_os_control_command(text: str) -> Optional[InstantMatch]:
         return _os_match("audio.volume.set", {"percent": pct}, raw, f"instant os_control audio.volume.set ({pct}%)")
 
     m_vol_step = re.match(
-        r"^(?:turn\s+(?:the\s+)?volume\s+(up|down)|volume\s+(up|down)|(louder|quieter|softer|raise\s+volume|lower\s+volume))"
+        r"^(?:turn\s+(?:the\s+)?(?:volume|sound|audio)\s+(up|down)|"
+        r"turn\s+(up|down)\s+(?:the\s+)?(?:volume|sound|audio)|"
+        r"(?:volume|sound)\s+(up|down)|"
+        r"(?:(?:a\s+(?:little|bit)\s+)?(louder|quieter|softer)|"
+        r"(raise|increase|lower|decrease)\s+(?:the\s+)?(?:volume|sound)|"
+        r"(too\s+loud)))"
         r"(?:\s+(?:by\s+)?(\d{1,2})\s*%?)?$",
         low,
     )
     if m_vol_step:
-        tok = m_vol_step.group(1) or m_vol_step.group(2) or m_vol_step.group(3) or ""
-        step = int(m_vol_step.group(4)) if m_vol_step.group(4) else 10
-        delta = step if tok in ("up", "louder", "raise volume") else -step
+        tok = (
+            m_vol_step.group(1)
+            or m_vol_step.group(2)
+            or m_vol_step.group(3)
+            or m_vol_step.group(4)
+            or m_vol_step.group(5)
+            or m_vol_step.group(6)
+            or ""
+        )
+        step = int(m_vol_step.group(7)) if m_vol_step.group(7) else 10
+        delta = step if tok in ("up", "louder", "raise", "increase") else -step
         return _os_match("audio.volume.step", {"delta": delta}, raw, f"instant os_control audio.volume.step ({delta:+d}%)")
 
-    if re.match(r"^(?:mute(?:\s+(?:the\s+)?(?:audio|sound|volume|speakers?))?|silence\s+audio)$", low):
+    if re.match(r"^toggle\s+(?:the\s+)?(?:audio\s+|sound\s+)?mute$", low):
+        return _os_match("audio.volume.mute", {"toggle": True}, raw, "instant os_control audio.volume.mute (toggle)")
+    if re.match(
+        r"^(?:mute(?:\s+(?:it|the\s+|my\s+)?(?:audio|sound|volume|speakers?))?|mute\s+it|"
+        r"turn\s+off\s+(?:the\s+)?(?:audio|sound|volume)|silence\s+audio)$",
+        low,
+    ):
         return _os_match("audio.volume.mute", {"muted": True}, raw, "instant os_control audio.volume.mute (on)")
-    if re.match(r"^(?:unmute(?:\s+(?:the\s+)?(?:audio|sound|volume|speakers?))?|restore\s+sound)$", low):
+    if re.match(
+        r"^(?:unmute(?:\s+(?:it|the\s+|my\s+)?(?:audio|sound|volume|speakers?))?|unmute\s+it|"
+        r"turn\s+on\s+(?:the\s+)?(?:audio|sound|volume)|restore\s+sound)$",
+        low,
+    ):
         return _os_match("audio.volume.mute", {"muted": False}, raw, "instant os_control audio.volume.mute (off)")
-    if re.match(r"^(?:mute\s+(?:the\s+|my\s+)?mic(?:rophone)?|mic(?:rophone)?\s+mute|turn\s+off\s+(?:the\s+|my\s+)?mic(?:rophone)?)$", low):
+    if re.match(
+        r"^(?:mute\s+(?:the\s+|my\s+)?mic(?:rophone)?|mic(?:rophone)?\s+(?:mute|off)|"
+        r"turn\s+off\s+(?:the\s+|my\s+)?mic(?:rophone)?)$",
+        low,
+    ):
         return _os_match("audio.mic.mute", {"muted": True}, raw, "instant os_control audio.mic.mute (on)")
-    if re.match(r"^(?:unmute\s+(?:the\s+|my\s+)?mic(?:rophone)?|turn\s+on\s+(?:the\s+|my\s+)?mic(?:rophone)?)$", low):
+    if re.match(
+        r"^(?:unmute\s+(?:the\s+|my\s+)?mic(?:rophone)?|mic(?:rophone)?\s+(?:unmute|on)|"
+        r"turn\s+on\s+(?:the\s+|my\s+)?mic(?:rophone)?)$",
+        low,
+    ):
         return _os_match("audio.mic.mute", {"muted": False}, raw, "instant os_control audio.mic.mute (off)")
 
     # Display brightness / night light / theme / XR
@@ -735,14 +904,27 @@ def match_os_control_command(text: str) -> Optional[InstantMatch]:
         return _os_match("display.brightness.set", {"percent": pct}, raw, f"instant os_control display.brightness.set ({pct}%)")
 
     m_br_step = re.match(
-        r"^(?:(dim|darken|lower)\s+(?:the\s+)?(?:screen|display|brightness)|"
+        r"^(?:(dim|darken|lower|decrease)\s+(?:the\s+)?(?:screen|display|brightness)|"
         r"(brighten|raise|increase)\s+(?:the\s+)?(?:screen|display|brightness)|"
-        r"brightness\s+(up|down))(?:\s+(?:by\s+)?(\d{1,2})\s*%?)?$",
+        r"turn\s+(up|down)\s+(?:the\s+)?(?:screen\s+)?brightness|"
+        r"turn\s+(?:the\s+)?(?:screen\s+)?brightness\s+(up|down)|"
+        r"make\s+(?:the\s+screen|the\s+display|it)\s+(?:a\s+(?:little|bit)\s+)?(dimmer|darker|brighter)|"
+        r"(?:screen|display)\s+(dimmer|darker|brighter)|"
+        r"brightness\s+(up|down)|"
+        r"(too\s+bright|too\s+dark))(?:\s+(?:by\s+)?(\d{1,2})\s*%?)?$",
         low,
     )
     if m_br_step:
-        step = int(m_br_step.group(4)) if m_br_step.group(4) else 15
-        is_up = bool(m_br_step.group(2)) or (m_br_step.group(3) == "up")
+        step = int(m_br_step.group(9)) if m_br_step.group(9) else 15
+        is_up = bool(
+            m_br_step.group(2)
+            or m_br_step.group(3) == "up"
+            or m_br_step.group(4) == "up"
+            or m_br_step.group(5) == "brighter"
+            or m_br_step.group(6) == "brighter"
+            or m_br_step.group(7) == "up"
+            or m_br_step.group(8) == "too dark"
+        )
         delta = step if is_up else -step
         return _os_match("display.brightness.step", {"delta": delta}, raw, f"instant os_control display.brightness.step ({delta:+d}%)")
 

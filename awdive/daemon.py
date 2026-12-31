@@ -264,6 +264,7 @@ class AwdiveDaemon:
         self._esc_window_s = ESC_DOUBLE_TAP_WINDOW_S
         self._ui_ready = False
         self._mic_session_gen = 0
+        self._mic_error_msg = ""
 
         self.voice = VoiceIO(
             stt_url=str(self.cfg.get("stt_url")),
@@ -567,6 +568,7 @@ class AwdiveDaemon:
             on_submit=self._handle_submit,
             on_mic_toggle=self._handle_mic_toggle,
             on_stop=self._handle_stop,
+            on_pause=self._handle_pause,
             on_resume=self._handle_resume,
             on_confirm=self._handle_confirm,
             on_settings_change=self._handle_settings_change,
@@ -590,12 +592,31 @@ class AwdiveDaemon:
     def _on_engine_state(self, st: Dict[str, Any]) -> bool:
         self._sync_drive_submap(st)
         self._emit_state_telemetry(st)
+        phase = str(st.get("phase") or "idle").strip().lower()
         if not bool(st.get("active")):
             self._stop_barge_in_watch()
         if self.hud:
             self.hud.update_engine_state(st)
+            if (
+                phase in ("idle", "done", "error")
+                and getattr(self, "_pending_os_confirm", None) is None
+                and bool(getattr(self.hud, "_confirming", False))
+                and callable(getattr(self.hud, "set_confirmation", None))
+            ):
+                self.hud.set_confirmation(None)
         if self.overlay:
             self.overlay.set_driving_state(bool(st.get("active")), bool(st.get("paused_takeover")))
+            set_vp = getattr(self.overlay, "set_visual_phase", None)
+            if callable(set_vp):
+                try:
+                    vstate = _overlay_hud.resolve_hud_visual_state(
+                        st,
+                        listening=self._is_voice_listening(),
+                        confirming=bool(getattr(self, "_pending_os_confirm", None) or phase == "awaiting_confirm"),
+                    )
+                    set_vp(vstate)
+                except Exception:
+                    pass
         return False
 
     def _on_annotations(self, shapes: List[Dict[str, Any]]) -> bool:
@@ -650,7 +671,38 @@ class AwdiveDaemon:
         return False
 
     def _handle_submit(self, text: str) -> None:
-        self.engine.start_task(text)
+        clean = str(text or "").strip()
+        if not clean:
+            return
+        pending_os = getattr(self, "_pending_os_confirm", None)
+        pending_eng = getattr(getattr(self, "engine", None), "_pending_confirm", None)
+        if pending_os is not None or pending_eng is not None:
+            norm = re.sub(r"[^a-z0-9\s]", "", clean.lower()).strip()
+            if norm in ("confirm", "approve", "allow", "allow now", "yes", "yes confirm", "yes please", "do it", "proceed", "go ahead", "ok", "okay"):
+                self._handle_confirm(True)
+                return
+            if norm in ("cancel", "deny", "no", "no thanks", "nope", "abort", "stop", "never mind", "dont", "dismiss", "back"):
+                self._handle_confirm(False)
+                return
+            # Starting a new command clears any stale pending confirmation card cleanly
+            if pending_os is not None:
+                self._pending_os_confirm = None
+                if self.hud and callable(getattr(self.hud, "set_confirmation", None)):
+                    self._ui_call(lambda: self.hud.set_confirmation(None))
+        # Direct agent pause/resume/stop typed in HUD entry
+        os_act = os_control.parse_os_control(clean)
+        if isinstance(os_act, dict) and str(os_act.get("control_id") or "") in ("agent.pause", "agent.resume", "agent.stop"):
+            res = os_control.execute_os_control(
+                os_act,
+                engine=getattr(self, "engine", None),
+                daemon=self,
+                os_tier=self._resolve_os_tier(),
+            )
+            spoken = str(res.get("spoken_reply") or "").strip()
+            if spoken and self.hud and hasattr(self.hud, "_status_lbl"):
+                self._ui_call(lambda s=spoken: self.hud._status_lbl.set_text(s[:76]))
+            return
+        self.engine.start_task(clean)
 
     def _is_voice_listening(self) -> bool:
         return bool(getattr(self.voice, "is_listening", False))
@@ -689,6 +741,8 @@ class AwdiveDaemon:
     def _reset_listening_status_if_stale(self, *, force: bool = False) -> None:
         if not self.hud or not hasattr(self.hud, "_status_lbl"):
             return
+        if not force and getattr(self, "_mic_error_msg", ""):
+            return
         lbl = self.hud._status_lbl
         cur = ""
         get_text = getattr(lbl, "get_text", None)
@@ -700,8 +754,22 @@ class AwdiveDaemon:
         if force or cur.startswith("Listening") or cur.startswith("Hearing:"):
             lbl.set_text("Ready · Press Ctrl+Space anytime")
 
+    def _on_voice_error(self, message: str, *, gen: Optional[int] = None) -> bool:
+        if gen is not None and gen != getattr(self, "_mic_session_gen", gen):
+            return False
+        clean = " ".join(str(message or "").split()).strip()
+        if not clean:
+            return False
+        self._mic_error_msg = clean
+        if self.hud:
+            self.hud.set_mic_state(False, 0.0)
+            if hasattr(self.hud, "_status_lbl"):
+                self.hud._status_lbl.set_text(clean[:88])
+        return False
+
     def _stop_mic_and_reset_ui(self, *, reset_status: bool = True) -> None:
         self._mic_session_gen = getattr(self, "_mic_session_gen", 0) + 1
+        self._mic_error_msg = ""
         try:
             self.voice.stop_listening()
         except Exception:
@@ -728,6 +796,7 @@ class AwdiveDaemon:
 
         self._stop_barge_in_watch()
         self._mic_session_gen = getattr(self, "_mic_session_gen", 0) + 1
+        self._mic_error_msg = ""
         my_gen = self._mic_session_gen
 
         if self.hud:
@@ -748,16 +817,23 @@ class AwdiveDaemon:
                 listen_kwargs["on_partial_transcript"] = lambda txt, g=my_gen: self._on_voice_partial(txt, gen=g)
             if has_varkw or "on_barge_in" in params:
                 listen_kwargs["on_barge_in"] = self._on_voice_barge_in
+            if has_varkw or "on_error" in params:
+                listen_kwargs["on_error"] = lambda err, g=my_gen: self._ui_call(lambda: self._on_voice_error(err, gen=g))
         except (TypeError, ValueError):
             pass
 
         started = bool(self.voice.start_listening(**listen_kwargs))
         if not started:
             self._mic_session_gen += 1
+            err_hint = (
+                str(getattr(self.voice, "last_error", "") or "").strip()
+                or "Microphone unavailable — check audio input or type your command below"
+            )
+            self._mic_error_msg = err_hint
             if self.hud:
                 self.hud.set_mic_state(False, 0.0)
                 if hasattr(self.hud, "_status_lbl"):
-                    self.hud._status_lbl.set_text("Microphone unavailable (pw-record not ready)")
+                    self.hud._status_lbl.set_text(err_hint[:88])
             return False
 
         bridge = self._maybe_bridge()
@@ -798,10 +874,16 @@ class AwdiveDaemon:
         pending_eng = getattr(getattr(self, "engine", None), "_pending_confirm", None)
         if pending_os is not None or pending_eng is not None:
             norm = re.sub(r"[^a-z0-9\s]", "", str(txt or "").strip().lower()).strip()
-            if norm in ("confirm", "approve", "allow", "allow now", "yes", "yes confirm", "do it", "proceed"):
+            if norm in (
+                "confirm", "approve", "allow", "allow now", "yes", "yes confirm",
+                "yes please", "do it", "proceed", "go ahead", "ok", "okay",
+            ):
                 self._handle_confirm(True)
                 return False
-            if norm in ("cancel", "deny", "no", "abort", "stop", "never mind", "dont"):
+            if norm in (
+                "cancel", "deny", "no", "no thanks", "nope", "abort",
+                "stop", "never mind", "dont", "dismiss", "back",
+            ):
                 self._handle_confirm(False)
                 return False
 
@@ -815,27 +897,65 @@ class AwdiveDaemon:
                 daemon=self,
                 os_tier=tier,
             )
+            # Graceful "undo that" fallback: if no recent OS setting exists, fall back to ledger rollback or app Ctrl+Z
+            if (
+                str(os_act.get("control_id") or "") == "os.undo"
+                and not res.get("applied")
+                and str(res.get("error") or "") == "nothing to undo"
+                and "setting" not in str(txt or "").lower()
+                and "revert" not in str(txt or "").lower()
+            ):
+                rb = self._handle_rollback({})
+                if rb.get("ok"):
+                    spoken_rb = f"Undid {rb.get('type', 'last action')}."
+                    if self.hud and hasattr(self.hud, "_status_lbl"):
+                        self.hud._status_lbl.set_text(spoken_rb[:76])
+                    return False
+                eng = getattr(self, "engine", None)
+                exec_fn = getattr(eng, "_exec_action", None) if eng is not None else None
+                if callable(exec_fn):
+                    try:
+                        exec_fn({"type": "key", "keys": "Ctrl+z"}, self._build_lightweight_frame())
+                        if self.hud and hasattr(self.hud, "_status_lbl"):
+                            self.hud._status_lbl.set_text("Undid last action (Ctrl+Z)")
+                        return False
+                    except Exception:
+                        pass
             if res.get("needs_confirmation"):
+                cid_s = str(res.get("control_id") or "")
+                summary = str(
+                    res.get("action_summary")
+                    or os_control.describe_os_control(cid_s, os_act.get("params"))
+                )
                 pending = {
                     "action": dict(os_act),
                     "os_tier": tier,
+                    "summary": summary,
                     "reason": str(res.get("reason") or res.get("spoken_reply") or "Confirmation required"),
-                    "control_id": str(res.get("control_id") or ""),
+                    "control_id": cid_s,
                 }
                 self._pending_os_confirm = pending
                 if self.hud and callable(getattr(self.hud, "set_confirmation", None)):
                     self._ui_call(
                         lambda p=pending: self.hud.set_confirmation(
-                            {"reason": p["reason"], "action": p["action"], "os_control": True}
+                            {
+                                "reason": p["reason"],
+                                "summary": p["summary"],
+                                "action": p["action"],
+                                "control_id": p["control_id"],
+                                "os_tier": p["os_tier"],
+                                "os_control": True,
+                            }
                         )
                     )
-            spoken = str(res.get("spoken_reply") or res.get("control_id") or txt)
+            spoken = str(res.get("spoken_reply") or "").strip()
+            status_disp = spoken or str(res.get("action_summary") or txt)
             if self.hud and hasattr(self.hud, "_status_lbl"):
-                self.hud._status_lbl.set_text(spoken[:70])
+                self.hud._status_lbl.set_text(status_disp[:76])
             if bridge is not None:
                 pillar = "executive" if res.get("ok") else "safety"
                 neuron = "aither" if res.get("ok") else "decision_gate"
-                bridge.emit_neuron_pulse_async(pillar, neuron, 0.85, f"OS control: {spoken[:90]}")
+                bridge.emit_neuron_pulse_async(pillar, neuron, 0.85, f"OS control: {status_disp[:90]}")
             speak_fn = getattr(getattr(self, "voice", None), "speak", None)
             if callable(speak_fn) and spoken:
                 try:
@@ -854,6 +974,9 @@ class AwdiveDaemon:
 
     def _handle_stop(self, reason: str = "Stopped by user") -> None:
         try:
+            self._pending_os_confirm = None
+            if self.hud and callable(getattr(self.hud, "set_confirmation", None)):
+                self._ui_call(lambda: self.hud.set_confirmation(None))
             self._stop_barge_in_watch()
             self._stop_mic_and_reset_ui(reset_status=True)
             self.voice.stop_speaking()
@@ -867,6 +990,15 @@ class AwdiveDaemon:
         finally:
             self._reset_drive_submap(force=True)
 
+    def _handle_pause(self, reason: str = "Paused by user") -> None:
+        eng = getattr(self, "engine", None)
+        pause_fn = getattr(eng, "pause_for_takeover", None) if eng is not None else None
+        if callable(pause_fn):
+            pause_fn(reason)
+        else:
+            self._handle_stop(reason=reason)
+        self._reset_drive_submap()
+
     def _handle_resume(self) -> None:
         self.engine.resume_after_takeover()
 
@@ -877,7 +1009,14 @@ class AwdiveDaemon:
             if self.hud and callable(getattr(self.hud, "set_confirmation", None)):
                 self._ui_call(lambda: self.hud.set_confirmation(None))
             if not approved:
-                spoken = f"Cancelled {pending.get('control_id') or 'OS command'}."
+                human = str(
+                    pending.get("summary")
+                    or os_control.describe_os_control(
+                        str(pending.get("control_id") or ""),
+                        (pending.get("action") or {}).get("params") if isinstance(pending.get("action"), dict) else None,
+                    )
+                )
+                spoken = f"Cancelled: {human}."
             else:
                 res = os_control.execute_os_control(
                     pending["action"],
@@ -886,9 +1025,9 @@ class AwdiveDaemon:
                     os_tier=pending.get("os_tier"),
                     confirmations_enabled=False,
                 )
-                spoken = str(res.get("spoken_reply") or res.get("control_id") or "OS control applied.")
+                spoken = str(res.get("spoken_reply") or res.get("action_summary") or "OS setting applied.")
             if self.hud and hasattr(self.hud, "_status_lbl"):
-                self._ui_call(lambda s=spoken: self.hud._status_lbl.set_text(s[:70]))
+                self._ui_call(lambda s=spoken: self.hud._status_lbl.set_text(s[:76]))
             speak_fn = getattr(getattr(self, "voice", None), "speak", None)
             if callable(speak_fn) and spoken:
                 try:
@@ -2042,12 +2181,40 @@ class AwdiveDaemon:
                 }
             else:
                 return {"ok": False, "action": "os_control", "error": "control_id or command required"}
+            tier_eff = str(cmd.get("os_tier") or self._resolve_os_tier())
             res = os_control.execute_os_control(
                 act_doc,
                 engine=getattr(self, "engine", None),
                 daemon=self,
-                os_tier=str(cmd.get("os_tier") or self._resolve_os_tier()),
+                os_tier=tier_eff,
             )
+            if res.get("needs_confirmation"):
+                cid_s = str(res.get("control_id") or "")
+                summary = str(
+                    res.get("action_summary")
+                    or os_control.describe_os_control(cid_s, act_doc.get("params"))
+                )
+                pending = {
+                    "action": dict(act_doc),
+                    "os_tier": tier_eff,
+                    "summary": summary,
+                    "reason": str(res.get("reason") or res.get("spoken_reply") or "Confirmation required"),
+                    "control_id": cid_s,
+                }
+                self._pending_os_confirm = pending
+                if self.hud and callable(getattr(self.hud, "set_confirmation", None)):
+                    self._ui_call(
+                        lambda p=pending: self.hud.set_confirmation(
+                            {
+                                "reason": p["reason"],
+                                "summary": p["summary"],
+                                "action": p["action"],
+                                "control_id": p["control_id"],
+                                "os_tier": p["os_tier"],
+                                "os_control": True,
+                            }
+                        )
+                    )
             return {"action": "os_control", **res}
 
         if action in ("os_control_state", "os-control-state", "os_state"):
@@ -2308,13 +2475,7 @@ class AwdiveDaemon:
             return {"ok": True, "action": "resume"}
 
         if action == "pause":
-            eng = getattr(self, "engine", None)
-            pause_fn = getattr(eng, "pause_for_takeover", None) if eng is not None else None
-            if callable(pause_fn):
-                pause_fn(str(cmd.get("reason") or "Paused by user"))
-            else:
-                self._handle_stop(reason=str(cmd.get("reason") or "Paused by user"))
-            self._reset_drive_submap()
+            self._handle_pause(str(cmd.get("reason") or "Paused by user"))
             return {"ok": True, "action": "pause", "submap_reset": True}
 
         if action == "confirm":
