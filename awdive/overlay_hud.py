@@ -38,6 +38,179 @@ HUD_MODE_META: Dict[str, Tuple[str, str]] = {
     "background": ("◌ Background", "background"),
 }
 
+HUD_VISUAL_STATES: Tuple[str, ...] = (
+    "idle",
+    "listening",
+    "thinking",
+    "acting",
+    "confirm",
+    "paused",
+)
+
+HUD_STATE_META: Dict[str, Dict[str, Any]] = {
+    "idle": {
+        "label": "Ready",
+        "glyph": "●",
+        "frames": ("●",),
+        "css": "state-idle",
+    },
+    "listening": {
+        "label": "Listening",
+        "glyph": "●",
+        "frames": ("●", "◉"),
+        "css": "state-listening",
+    },
+    "thinking": {
+        "label": "Thinking",
+        "glyph": "◌",
+        "frames": ("◌", "◔", "◑", "◕"),
+        "css": "state-thinking",
+    },
+    "acting": {
+        "label": "Acting",
+        "glyph": "⚡",
+        "frames": ("⚡", "✦"),
+        "css": "state-acting",
+    },
+    "confirm": {
+        "label": "Confirm",
+        "glyph": "⚠",
+        "frames": ("⚠",),
+        "css": "state-confirm",
+    },
+    "paused": {
+        "label": "Paused",
+        "glyph": "⏸",
+        "frames": ("⏸",),
+        "css": "state-paused",
+    },
+}
+
+_THINKING_PHASES = frozenset({"seeing", "capturing", "observing", "perceiving", "thinking", "planning", "grounding"})
+_ACTING_PHASES = frozenset({"acting", "driving", "executing", "clicking", "typing", "streaming"})
+_CONFIRM_PHASES = frozenset({"confirm", "confirming", "awaiting_confirm", "guardrail"})
+
+
+def is_reduced_motion_enabled() -> bool:
+    """Return True when reduced motion is requested via env or GTK settings."""
+    env_rm = str(os.environ.get("AWDIVE_REDUCED_MOTION") or os.environ.get("AWNIX_REDUCED_MOTION") or "").strip().lower()
+    if env_rm in ("1", "true", "yes", "on"):
+        return True
+    if env_rm in ("0", "false", "no", "off"):
+        return False
+    try:
+        settings = Gtk.Settings.get_default()
+        if settings is not None and not bool(settings.get_property("gtk-enable-animations")):
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def resolve_hud_visual_state(
+    engine_state: Optional[Dict[str, Any]] = None,
+    *,
+    listening: bool = False,
+    confirming: bool = False,
+) -> str:
+    """Map live engine, voice, and safety-gate signals to one of the 6 canonical HUD visual states."""
+    st = engine_state if isinstance(engine_state, dict) else {}
+    phase = str(st.get("phase") or "idle").strip().lower()
+    active = bool(st.get("active"))
+    paused = bool(st.get("paused_takeover")) or phase == "paused_takeover"
+
+    if confirming or phase in _CONFIRM_PHASES:
+        return "confirm"
+    if paused:
+        return "paused"
+    if listening or phase in ("listening", "voice", "hearing"):
+        return "listening"
+    if active:
+        if phase in _ACTING_PHASES:
+            return "acting"
+        if phase in _THINKING_PHASES:
+            return "thinking"
+        return "acting"
+    return "idle"
+
+
+def format_confirmation_card(info: Optional[Dict[str, Any]]) -> Tuple[str, str]:
+    """Return a clean plain-English (title, detail) pair for a safety-gate confirmation card."""
+    if not isinstance(info, dict):
+        return ("Confirm high-impact action", "Review carefully · Esc to cancel or say \"allow\" / \"cancel\"")
+
+    action = info.get("action") if isinstance(info.get("action"), dict) else {}
+    act_type = str(action.get("type") or "").strip().lower()
+    explicit_summary = str(info.get("summary") or info.get("action_summary") or "").strip()
+    raw_reason = str(info.get("reason") or "").strip()
+
+    title = explicit_summary
+    detail = ""
+
+    if act_type == "os_control" or info.get("os_control"):
+        cid = str(action.get("control_id") or info.get("control_id") or "").strip().lower()
+        params = action.get("params") if isinstance(action.get("params"), dict) else {}
+        if not title:
+            try:
+                from . import os_control as _os_ctrl
+
+                title = _os_ctrl.describe_os_control(cid, params)
+            except Exception:
+                title = cid.replace(".", " ").replace("_", " ").strip().capitalize() or "Change system setting"
+        tier_raw = str(info.get("os_tier") or "").strip()
+        tier_disp = ""
+        if tier_raw:
+            try:
+                from . import os_control as _os_ctrl
+
+                tier_disp = _os_ctrl.format_os_tier_label(tier_raw)
+            except Exception:
+                tier_disp = tier_raw
+        if tier_disp:
+            detail = f"Protected system setting in {tier_disp} · Esc to cancel or say \"allow\" / \"cancel\""
+        else:
+            detail = "Protected system setting · Esc to cancel or say \"allow\" / \"cancel\""
+        return (f"Confirm: {title}", detail)
+
+    if not title:
+        if act_type == "key":
+            keys = str(action.get("keys") or action.get("key") or "").strip()
+            low_k = keys.lower()
+            if any(c in low_k for c in ("ctrl+q", "alt+f4", "ctrl+w", "ctrl+f4")):
+                title = f"Close current window or tab ({keys})"
+                detail = "Protected shortcut to prevent losing unsaved work"
+            elif "return" in low_k or "enter" in low_k:
+                title = f"Send or submit ({keys})"
+                detail = "This shortcut may immediately send a message or submit a form"
+            elif "delete" in low_k:
+                title = f"Permanently delete ({keys})"
+                detail = "This shortcut may bypass the trash"
+            else:
+                title = f"Press shortcut {keys}" if keys else "Press protected key shortcut"
+        elif act_type in ("click", "el_press"):
+            lbl = str(action.get("label") or action.get("name") or "").strip()
+            title = f"Click \"{lbl[:48]}\"" if lbl else "Click a high-impact control"
+        elif act_type in ("type", "el_type"):
+            txt_preview = " ".join(str(action.get("text") or "").split())[:42]
+            title = f"Type \"{txt_preview}\"" if txt_preview else "Type multi-line text"
+            if "line break" in raw_reason.lower() or "newline" in raw_reason.lower():
+                detail = "Includes a line break that may immediately send or submit"
+        elif act_type == "open_app":
+            cmd_name = str(action.get("command") or action.get("app") or "").strip()[:40]
+            title = f"Launch {cmd_name}" if cmd_name else "Launch an application"
+        elif raw_reason:
+            title = raw_reason[:76]
+        else:
+            title = "Allow high-impact action"
+
+    if not detail:
+        if raw_reason and raw_reason.lower() != title.lower() and not raw_reason.lower().startswith("os control '"):
+            detail = f"{raw_reason[:84]} · Esc to cancel"
+        else:
+            detail = "Paused by Aither safety gate · Esc to cancel or say \"allow\" / \"cancel\""
+
+    return (f"Confirm: {title}" if not title.lower().startswith("confirm:") else title, detail)
+
 
 def next_hud_mode(current: Optional[str]) -> str:
     """Cycle HUD mode cleanly: drive -> guide -> background -> drive."""
@@ -49,24 +222,42 @@ def next_hud_mode(current: Optional[str]) -> str:
     return HUD_MODE_CYCLE[(idx + 1) % len(HUD_MODE_CYCLE)]
 
 
-def _build_hud_css(theme: Dict[str, Any]) -> bytes:
-    accent = str(theme.get("accent") or "#10b981")
-    accent_alt = str(theme.get("accent_alt") or "#f97316")
-    bg_deep = str(theme.get("bg_deep") or "#090c10")
-    bg_base = str(theme.get("bg_base") or "#0c1016")
-    fg = str(theme.get("fg") or "#f3f6f9")
-    fg_dim = str(theme.get("fg_dim") or "#cbd5e1")
-    urgent = str(theme.get("urgent") or "#fb7185")
-    warn = str(theme.get("warn") or "#f59e0b")
-    ar, ag, ab = hex_to_rgb01(accent)
-    a2r, a2g, a2b = hex_to_rgb01(accent_alt)
-    dr, dg, db = hex_to_rgb01(bg_deep, (9 / 255.0, 12 / 255.0, 16 / 255.0))
-    br, bg_g, bb = hex_to_rgb01(bg_base, (12 / 255.0, 16 / 255.0, 22 / 255.0))
-    shell_bg = f"rgba({int(dr*255)}, {int(dg*255)}, {int(db*255)}, 0.94)"
-    pop_bg = f"rgba({int(br*255)}, {int(bg_g*255)}, {int(bb*255)}, 0.96)"
-    acc_rgba = f"rgba({int(ar*255)}, {int(ag*255)}, {int(ab*255)}, 0.48)"
+def _build_hud_css(theme: Dict[str, Any], *, reduced_motion: Optional[bool] = None) -> bytes:
+    """Generate canonical Obsidian DarkGlass GTK4 CSS synced to live OS theme tokens."""
+    accent = str(theme.get("accent") or "#38bdf8")
+    accent_alt = str(theme.get("accent_alt") or "#8b5cf6")
+    bg_deep = str(theme.get("bg_deep") or "#07080b")
+    bg_base = str(theme.get("bg_base") or "#0c0e13")
+    fg = str(theme.get("fg") or "#f1f5f9")
+    fg_dim = str(theme.get("fg_dim") or "#94a3b8")
+    good = str(theme.get("good") or "#34d399")
+    urgent = str(theme.get("urgent") or "#f87171")
+    warn = str(theme.get("warn") or "#f5a642")
+
+    ar, ag, ab = hex_to_rgb01(accent, (56 / 255.0, 189 / 255.0, 248 / 255.0))
+    a2r, a2g, a2b = hex_to_rgb01(accent_alt, (139 / 255.0, 92 / 255.0, 246 / 255.0))
+    dr, dg, db = hex_to_rgb01(bg_deep, (7 / 255.0, 8 / 255.0, 11 / 255.0))
+    br, bg_g, bb = hex_to_rgb01(bg_base, (12 / 255.0, 14 / 255.0, 19 / 255.0))
+    wr, wg, wb = hex_to_rgb01(warn, (245 / 255.0, 166 / 255.0, 66 / 255.0))
+    ur, ug, ub = hex_to_rgb01(urgent, (248 / 255.0, 113 / 255.0, 113 / 255.0))
+    gr, gg, gb = hex_to_rgb01(good, (52 / 255.0, 211 / 255.0, 153 / 255.0))
+
+    shell_bg_top = f"rgba({int(br*255)}, {int(bg_g*255)}, {int(bb*255)}, 0.96)"
+    shell_bg_bot = f"rgba({int(dr*255)}, {int(dg*255)}, {int(db*255)}, 0.94)"
+    pop_bg = f"rgba({int(br*255)}, {int(bg_g*255)}, {int(bb*255)}, 0.97)"
+    acc_rgba = f"rgba({int(ar*255)}, {int(ag*255)}, {int(ab*255)}, 0.46)"
     acc_soft = f"rgba({int(ar*255)}, {int(ag*255)}, {int(ab*255)}, 0.16)"
-    acc_alt_soft = f"rgba({int(a2r*255)}, {int(a2g*255)}, {int(a2b*255)}, 0.22)"
+    acc_alt_rgba = f"rgba({int(a2r*255)}, {int(a2g*255)}, {int(a2b*255)}, 0.50)"
+    acc_alt_soft = f"rgba({int(a2r*255)}, {int(a2g*255)}, {int(a2b*255)}, 0.18)"
+    warn_rgba = f"rgba({int(wr*255)}, {int(wg*255)}, {int(wb*255)}, 0.56)"
+    warn_soft = f"rgba({int(wr*255)}, {int(wg*255)}, {int(wb*255)}, 0.15)"
+    urg_rgba = f"rgba({int(ur*255)}, {int(ug*255)}, {int(ub*255)}, 0.56)"
+    urg_soft = f"rgba({int(ur*255)}, {int(ug*255)}, {int(ub*255)}, 0.18)"
+    good_soft = f"rgba({int(gr*255)}, {int(gg*255)}, {int(gb*255)}, 0.14)"
+
+    rm = is_reduced_motion_enabled() if reduced_motion is None else bool(reduced_motion)
+    t_fast = "0ms" if rm else "140ms cubic-bezier(0.22, 1, 0.36, 1)"
+    t_med = "0ms" if rm else "180ms cubic-bezier(0.22, 1, 0.36, 1)"
 
     css = f"""
 window, .background {{
@@ -76,119 +267,237 @@ window, .background {{
     font-family: "Inter", "JetBrains Mono", "Symbols Nerd Font Mono", sans-serif;
 }}
 .awdive-shell {{
-    background: {shell_bg};
-    border: 1px solid {acc_rgba};
-    border-radius: 18px;
-    padding: 8px 12px;
-    box-shadow: 0 14px 44px rgba(0, 0, 0, 0.72);
+    background-image: linear-gradient(180deg, {shell_bg_top}, {shell_bg_bot});
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    border-radius: 16px;
+    padding: 9px 12px;
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 16px 48px rgba(0, 0, 0, 0.72);
+    transition: border-color {t_med}, box-shadow {t_med};
 }}
-.awdive-shell.active {{
+.awdive-shell.state-idle {{
+    border: 1px solid rgba(255, 255, 255, 0.10);
+}}
+.awdive-shell.state-listening {{
+    border: 1.5px solid {urgent};
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.10), 0 0 26px {urg_soft}, 0 16px 48px rgba(0, 0, 0, 0.76);
+}}
+.awdive-shell.state-thinking {{
+    border: 1.5px solid {accent_alt};
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.10), 0 0 24px {acc_alt_soft}, 0 16px 48px rgba(0, 0, 0, 0.76);
+}}
+.awdive-shell.active, .awdive-shell.state-acting {{
     border: 1.5px solid {accent};
-    box-shadow: 0 0 24px {acc_soft}, 0 14px 44px rgba(0, 0, 0, 0.78);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.10), 0 0 26px {acc_soft}, 0 16px 48px rgba(0, 0, 0, 0.78);
 }}
-.awdive-shell.paused {{
+.awdive-shell.state-confirm {{
     border: 1.5px solid {warn};
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.10), 0 0 26px {warn_soft}, 0 16px 48px rgba(0, 0, 0, 0.78);
+}}
+.awdive-shell.paused, .awdive-shell.state-paused {{
+    border: 1.5px solid {warn};
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 0 20px {warn_soft}, 0 16px 48px rgba(0, 0, 0, 0.74);
 }}
 .awdive-brand {{
     background: {acc_soft};
     color: {accent};
     border: 1px solid {acc_rgba};
-    border-radius: 10px;
+    border-radius: 8px;
     padding: 4px 9px;
     font-size: 11px;
     font-weight: 800;
     letter-spacing: 0.7px;
 }}
 .awdive-entry {{
-    background: rgba(255, 255, 255, 0.05);
+    background: rgba(255, 255, 255, 0.045);
     color: {fg};
-    border: 1px solid rgba(255, 255, 255, 0.12);
-    border-radius: 11px;
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    border-radius: 8px;
     padding: 6px 11px;
     min-width: 340px;
     font-size: 13px;
+    transition: background-color {t_fast}, border-color {t_fast};
+}}
+.awdive-entry:hover {{
+    border-color: rgba(255, 255, 255, 0.18);
 }}
 .awdive-entry:focus-within {{
     border-color: {accent};
-    background: rgba(255, 255, 255, 0.08);
+    background: rgba(255, 255, 255, 0.075);
+}}
+.awdive-entry:focus-visible {{
+    outline: 2px solid {accent};
+    outline-offset: 2px;
 }}
 .awdive-btn {{
-    background: rgba(255, 255, 255, 0.06);
+    background: rgba(255, 255, 255, 0.055);
     color: {fg_dim};
-    border: 1px solid rgba(255, 255, 255, 0.10);
-    border-radius: 10px;
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    border-radius: 8px;
     padding: 5px 10px;
     font-size: 11.5px;
     font-weight: 600;
     min-height: 28px;
+    transition: background-color {t_fast}, border-color {t_fast}, color {t_fast};
 }}
 .awdive-btn:hover {{
-    background: rgba(255, 255, 255, 0.12);
+    background: rgba(255, 255, 255, 0.11);
+    border-color: rgba(255, 255, 255, 0.18);
     color: {fg};
+}}
+.awdive-btn:active {{
+    background: rgba(255, 255, 255, 0.16);
+}}
+.awdive-btn:focus-visible {{
+    outline: 2px solid {accent};
+    outline-offset: 2px;
 }}
 .awdive-btn.accent {{
     background: {acc_soft};
     color: {accent};
     border-color: {acc_rgba};
 }}
+.awdive-btn.accent:hover {{
+    background: rgba({int(ar*255)}, {int(ag*255)}, {int(ab*255)}, 0.24);
+    border-color: {accent};
+    color: {fg};
+}}
 .awdive-btn.guide {{
     background: {acc_alt_soft};
     color: {accent_alt};
-    border-color: {accent_alt};
+    border-color: {acc_alt_rgba};
 }}
 .awdive-btn.background {{
-    background: rgba(168, 85, 247, 0.20);
-    color: #c084fc;
-    border-color: rgba(192, 132, 252, 0.72);
+    background: rgba(139, 92, 246, 0.18);
+    color: #c4b5fd;
+    border-color: rgba(139, 92, 246, 0.52);
 }}
 .awdive-btn.mic-live {{
-    background: rgba(251, 113, 133, 0.25);
+    background: {urg_soft};
     color: {urgent};
     border-color: {urgent};
 }}
 .awdive-btn.stop {{
-    background: rgba(251, 113, 133, 0.16);
+    background: rgba({int(ur*255)}, {int(ug*255)}, {int(ub*255)}, 0.14);
     color: {urgent};
-    border-color: rgba(251, 113, 133, 0.45);
+    border-color: {urg_rgba};
 }}
-.awdive-btn.resume {{
-    background: rgba(245, 158, 11, 0.20);
+.awdive-btn.stop:hover {{
+    background: rgba({int(ur*255)}, {int(ug*255)}, {int(ub*255)}, 0.24);
+    border-color: {urgent};
+    color: {fg};
+}}
+.awdive-btn.resume, .awdive-btn.pause {{
+    background: {warn_soft};
     color: {warn};
+    border-color: {warn_rgba};
+}}
+.awdive-btn.resume:hover, .awdive-btn.pause:hover {{
+    background: rgba({int(wr*255)}, {int(wg*255)}, {int(wb*255)}, 0.26);
     border-color: {warn};
+    color: {fg};
 }}
 .awdive-status-row {{
     margin-top: 5px;
-    padding: 0 4px;
+    padding: 0 3px;
+}}
+.awdive-state-badge {{
+    border-radius: 999px;
+    padding: 2px 8px;
+    font-size: 10.5px;
+    font-weight: 700;
+    letter-spacing: 0.35px;
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    background: rgba(255, 255, 255, 0.06);
+    color: {fg_dim};
+    transition: background-color {t_fast}, border-color {t_fast}, color {t_fast};
+}}
+.awdive-state-badge.state-idle {{
+    background: {good_soft};
+    border-color: rgba({int(gr*255)}, {int(gg*255)}, {int(gb*255)}, 0.34);
+    color: {good};
+}}
+.awdive-state-badge.state-listening {{
+    background: {urg_soft};
+    border-color: {urg_rgba};
+    color: {urgent};
+}}
+.awdive-state-badge.state-thinking {{
+    background: {acc_alt_soft};
+    border-color: {acc_alt_rgba};
+    color: {accent_alt};
+}}
+.awdive-state-badge.state-acting {{
+    background: {acc_soft};
+    border-color: {acc_rgba};
+    color: {accent};
+}}
+.awdive-state-badge.state-confirm, .awdive-state-badge.state-paused {{
+    background: {warn_soft};
+    border-color: {warn_rgba};
+    color: {warn};
 }}
 .awdive-status-text {{
-    color: {fg_dim};
+    color: {fg};
     font-size: 11.5px;
+    font-weight: 500;
 }}
 .awdive-hint {{
-    color: rgba(203, 213, 225, 0.52);
+    color: rgba(203, 213, 225, 0.78);
     font-size: 10.5px;
 }}
 .awdive-confirm-bar {{
     margin-top: 7px;
-    padding: 8px 10px;
-    background: rgba(245, 158, 11, 0.13);
-    border: 1px solid rgba(245, 158, 11, 0.55);
+    padding: 10px 12px;
+    background: {warn_soft};
+    border: 1px solid {warn_rgba};
     border-radius: 12px;
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
 }}
 .awdive-confirm-label {{
-    color: #fde68a;
-    font-size: 12px;
-    font-weight: 600;
+    color: #fef3c7;
+    font-size: 12.5px;
+    font-weight: 700;
+}}
+.awdive-confirm-detail {{
+    color: rgba(241, 245, 249, 0.84);
+    font-size: 11px;
 }}
 popover > contents {{
     background: {pop_bg};
-    border: 1px solid {acc_rgba};
+    border: 1px solid rgba(255, 255, 255, 0.12);
     border-radius: 12px;
-    padding: 10px;
+    padding: 12px;
     color: {fg};
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 16px 40px rgba(0, 0, 0, 0.70);
+}}
+.awdive-pop-title {{
+    font-size: 12.5px;
+    font-weight: 700;
+    color: {fg};
+    margin-bottom: 2px;
+}}
+.awdive-pop-section {{
+    font-size: 10.5px;
+    font-weight: 700;
+    letter-spacing: 0.6px;
+    color: {fg_dim};
+}}
+.awdive-pop-sep {{
+    background: rgba(255, 255, 255, 0.07);
+    min-height: 1px;
+    margin: 2px 0;
 }}
 """
     return css.encode("utf-8")
+
+
+def _load_css_bytes(provider: Gtk.CssProvider, css_bytes: bytes) -> None:
+    """Load CSS cleanly on GTK 4.12+ (load_from_string) with older GTK4 fallback."""
+    load_str = getattr(provider, "load_from_string", None)
+    if callable(load_str):
+        load_str(css_bytes.decode("utf-8"))
+    else:
+        provider.load_from_data(css_bytes)
 
 
 def _rounded_rect(cr: cairo.Context, x: float, y: float, w: float, h: float, r: float) -> None:
@@ -322,6 +631,7 @@ class AnnotationOverlayWindow(Gtk.Window):
         self._ripples: List[Dict[str, Any]] = []
         self._active_border = False
         self._paused_border = False
+        self._visual_phase = "idle"
         self._cursor_aura: Optional[Tuple[int, int]] = None
         self._tick_id: int = 0
         self._t0 = time.monotonic()
@@ -370,6 +680,7 @@ class AnnotationOverlayWindow(Gtk.Window):
 
         self.connect("map", self._apply_click_through)
         self.connect("realize", self._apply_click_through)
+        self.connect("show", self._apply_click_through)
         self.connect("destroy", self._on_destroy)
 
         if monitor is not None and hasattr(monitor, "connect"):
@@ -438,6 +749,31 @@ class AnnotationOverlayWindow(Gtk.Window):
         self._paused_border = bool(paused)
         self._ensure_running()
 
+    def set_visual_phase(self, phase: str) -> None:
+        """Update visual edge-glow accent phase without altering click-through idle safety."""
+        norm = str(phase or "idle").strip().lower()
+        self._visual_phase = norm if norm in HUD_VISUAL_STATES else "idle"
+        if self.get_visible():
+            self._area.queue_draw()
+
+    def hide(self) -> None:
+        """Guarantee click-through safety & zero leaked timer ticks whenever hidden."""
+        if self._tick_id:
+            try:
+                GLib.source_remove(self._tick_id)
+            except Exception:
+                pass
+            self._tick_id = 0
+        self._apply_click_through()
+        super().hide()
+
+    def is_click_through_safe(self) -> bool:
+        """Return True iff overlay cannot steal input and stays hidden with zero ticks while idle."""
+        non_interactive = (not self.get_focusable()) and (not self.get_can_target())
+        if not self._has_visuals():
+            return bool(non_interactive and (not self.get_visible()) and (self._tick_id == 0))
+        return bool(non_interactive)
+
     def set_annotations(self, shapes: List[Dict[str, Any]]) -> None:
         now = time.monotonic()
         self._shapes = [{**s, "_born": now} for s in (shapes or [])]
@@ -458,16 +794,21 @@ class AnnotationOverlayWindow(Gtk.Window):
         if self._has_visuals():
             if not self.get_visible():
                 self.present()
+                self._apply_click_through()
                 GLib.idle_add(lambda: (self._apply_click_through(), False)[1])
             if not self._tick_id:
                 self._tick_id = GLib.timeout_add(24, self._on_tick)
             self._area.queue_draw()
         else:
             if self._tick_id:
-                GLib.source_remove(self._tick_id)
+                try:
+                    GLib.source_remove(self._tick_id)
+                except Exception:
+                    pass
                 self._tick_id = 0
+            self._apply_click_through()
             if self.get_visible():
-                self.hide()
+                super().hide()
 
     def _on_tick(self) -> bool:
         now = time.monotonic()
@@ -476,33 +817,54 @@ class AnnotationOverlayWindow(Gtk.Window):
         self._apply_click_through()
         if not self._has_visuals():
             self._tick_id = 0
-            self.hide()
+            super().hide()
             return False
         self._area.queue_draw()
         return True
 
     def _draw_label_pill(
-        self, cr: cairo.Context, x: float, y: float, text: str, rgb: Tuple[float, float, float]
+        self,
+        cr: cairo.Context,
+        x: float,
+        y: float,
+        text: str,
+        rgb: Tuple[float, float, float],
+        *,
+        canvas_w: float = 0.0,
+        canvas_h: float = 0.0,
     ) -> None:
         if not text:
             return
         cr.select_font_face("Inter", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
         cr.set_font_size(12.5)
         ext = cr.text_extents(text)
-        pad_x, pad_y = 9.0, 5.0
+        pad_x, pad_y = 10.0, 6.0
         bw = ext.width + pad_x * 2
         bh = ext.height + pad_y * 2
-        bx = max(12.0, x - bw / 2.0)
-        by = max(12.0, y - bh - 8.0)
+        bx = x - bw / 2.0
+        by = y - bh - 8.0
+        if canvas_w > 0:
+            bx = min(bx, max(12.0, canvas_w - bw - 12.0))
+        if canvas_h > 0:
+            by = min(by, max(12.0, canvas_h - bh - 12.0))
+        bx = max(12.0, bx)
+        by = max(12.0, by)
 
         _rounded_rect(cr, bx, by, bw, bh, 8.0)
-        cr.set_source_rgba(0.05, 0.07, 0.10, 0.90)
+        cr.set_source_rgba(12 / 255.0, 14 / 255.0, 19 / 255.0, 0.94)
         cr.fill_preserve()
-        cr.set_source_rgba(rgb[0], rgb[1], rgb[2], 0.92)
-        cr.set_line_width(1.4)
+        cr.set_source_rgba(rgb[0], rgb[1], rgb[2], 0.85)
+        cr.set_line_width(1.2)
         cr.stroke()
 
-        cr.set_source_rgba(0.96, 0.98, 1.0, 0.98)
+        # Subtle top specular hairline
+        cr.set_source_rgba(1.0, 1.0, 1.0, 0.12)
+        cr.set_line_width(1.0)
+        cr.move_to(bx + 8.0, by + 1.0)
+        cr.line_to(bx + bw - 8.0, by + 1.0)
+        cr.stroke()
+
+        cr.set_source_rgba(0.95, 0.96, 0.98, 0.98)
         cr.move_to(bx + pad_x, by + pad_y + ext.height - 1.0)
         cr.show_text(text)
 
@@ -512,28 +874,43 @@ class AnnotationOverlayWindow(Gtk.Window):
         cr.paint()
         cr.set_operator(cairo.OPERATOR_OVER)
 
+        apply_ct = getattr(self, "_apply_click_through", None)
+        if callable(apply_ct):
+            apply_ct()
+        has_vis = getattr(self, "_has_visuals", None)
+        if callable(has_vis) and not has_vis():
+            return
+
         now = time.monotonic()
-        pulse = 0.5 + 0.5 * math.sin((now - self._t0) * 4.2)
-        acc = self._theme.get("accent_rgb", (0.063, 0.725, 0.506))
-        alt = self._theme.get("accent_alt_rgb", (0.976, 0.451, 0.086))
-        warn = self._theme.get("warn_rgb", (0.96, 0.62, 0.04))
+        pulse = 0.5 if is_reduced_motion_enabled() else (0.5 + 0.5 * math.sin((now - self._t0) * 4.2))
+        acc = self._theme.get("accent_rgb", (56 / 255.0, 189 / 255.0, 248 / 255.0))
+        alt = self._theme.get("accent_alt_rgb", (139 / 255.0, 92 / 255.0, 246 / 255.0))
+        warn = self._theme.get("warn_rgb", (245 / 255.0, 166 / 255.0, 66 / 255.0))
+        urg = self._theme.get("urgent_rgb", (248 / 255.0, 113 / 255.0, 113 / 255.0))
 
         # 1. Active awdive Screen Edge Glow
         if self._active_border or self._paused_border:
-            c1 = warn if self._paused_border else acc
-            c2 = warn if self._paused_border else alt
-            alpha = 0.30 + 0.24 * pulse
+            vphase = getattr(self, "_visual_phase", "idle")
+            if self._paused_border or vphase in ("paused", "confirm"):
+                c1, c2 = warn, warn
+            elif vphase == "listening":
+                c1, c2 = urg, warn
+            elif vphase == "thinking":
+                c1, c2 = alt, acc
+            else:
+                c1, c2 = acc, alt
+            alpha = 0.28 + 0.22 * pulse
             pat = cairo.LinearGradient(0, 0, width, height)
             pat.add_color_stop_rgba(0.0, c1[0], c1[1], c1[2], alpha)
             pat.add_color_stop_rgba(1.0, c2[0], c2[1], c2[2], alpha)
             cr.set_source(pat)
-            cr.set_line_width(6.0)
-            _rounded_rect(cr, 3, 3, width - 6, height - 6, 12.0)
+            cr.set_line_width(5.0)
+            _rounded_rect(cr, 2.5, 2.5, width - 5, height - 5, 12.0)
             cr.stroke()
 
             # Inner crisp hairline
             cr.set_source_rgba(c1[0], c1[1], c1[2], 0.65)
-            cr.set_line_width(1.5)
+            cr.set_line_width(1.25)
             _rounded_rect(cr, 1.5, 1.5, width - 3, height - 3, 12.0)
             cr.stroke()
 
@@ -565,7 +942,7 @@ class AnnotationOverlayWindow(Gtk.Window):
             cr.arc(rx, ry, rad, 0, math.tau)
             cr.stroke()
             if rip.get("label") and age < 0.7:
-                self._draw_label_pill(cr, rx, ry - 18, str(rip["label"])[:36], acc)
+                self._draw_label_pill(cr, rx, ry - 18, str(rip["label"])[:36], acc, canvas_w=width, canvas_h=height)
 
         # 4. On-Screen awdive Visual Annotations (circle, box, arrow, text)
         for raw_sh in self._shapes:
@@ -590,7 +967,7 @@ class AnnotationOverlayWindow(Gtk.Window):
                 # Rotating outer dashed ring
                 cr.save()
                 cr.translate(lx, ly)
-                cr.rotate((now - self._t0) * 1.4)
+                cr.rotate(0.0 if is_reduced_motion_enabled() else (now - self._t0) * 1.4)
                 cr.set_dash([8.0, 6.0])
                 cr.set_line_width(1.6)
                 cr.set_source_rgba(1.0, 1.0, 1.0, 0.72)
@@ -598,7 +975,7 @@ class AnnotationOverlayWindow(Gtk.Window):
                 cr.stroke()
                 cr.restore()
                 if label:
-                    self._draw_label_pill(cr, lx, ly - r - 6.0, label, rgb)
+                    self._draw_label_pill(cr, lx, ly - r - 6.0, label, rgb, canvas_w=width, canvas_h=height)
 
             elif kind == "box":
                 lx = float(sh["lx"]) if sh.get("lx") is not None else 100.0
@@ -607,14 +984,14 @@ class AnnotationOverlayWindow(Gtk.Window):
                 bh = max(20.0, float(sh.get("lh") or 48.0))
                 x0 = lx - bw / 2.0
                 y0 = ly - bh / 2.0
-                _rounded_rect(cr, x0, y0, bw, bh, 10.0)
+                _rounded_rect(cr, x0, y0, bw, bh, 12.0)
                 cr.set_source_rgba(rgb[0], rgb[1], rgb[2], 0.14 + 0.06 * pulse)
                 cr.fill_preserve()
                 cr.set_source_rgba(rgb[0], rgb[1], rgb[2], 0.95)
                 cr.set_line_width(2.6)
                 cr.stroke()
                 if label:
-                    self._draw_label_pill(cr, lx, y0, label, rgb)
+                    self._draw_label_pill(cr, lx, y0, label, rgb, canvas_w=width, canvas_h=height)
 
             elif kind == "arrow":
                 x1 = float(sh["lx"]) if sh.get("lx") is not None else 100.0
@@ -635,12 +1012,12 @@ class AnnotationOverlayWindow(Gtk.Window):
                 cr.close_path()
                 cr.fill()
                 if label:
-                    self._draw_label_pill(cr, (x1 + x2) / 2.0, min(y1, y2) - 6.0, label, rgb)
+                    self._draw_label_pill(cr, (x1 + x2) / 2.0, min(y1, y2) - 6.0, label, rgb, canvas_w=width, canvas_h=height)
 
             elif kind == "text" and label:
                 lx = float(sh["lx"]) if sh.get("lx") is not None else (width / 2.0)
                 ly = float(sh["ly"]) if sh.get("ly") is not None else 140.0
-                self._draw_label_pill(cr, lx, ly + 26.0, label[:90], rgb)
+                self._draw_label_pill(cr, lx, ly + 26.0, label[:90], rgb, canvas_w=width, canvas_h=height)
 
 
 class MultiMonitorOverlay:
@@ -668,6 +1045,7 @@ class MultiMonitorOverlay:
         # Cached state replayed onto newly hotplugged monitors
         self._active_border = False
         self._paused_border = False
+        self._visual_phase = "idle"
         self._shapes: List[Dict[str, Any]] = []
         self._cursor_aura: Optional[Tuple[int, int]] = None
 
@@ -862,6 +1240,24 @@ class MultiMonitorOverlay:
         for win in self.windows:
             win.set_driving_state(self._active_border, self._paused_border)
 
+    def set_visual_phase(self, phase: str) -> None:
+        self._visual_phase = str(phase or "idle").strip().lower()
+        for win in self.windows:
+            if hasattr(win, "set_visual_phase"):
+                try:
+                    win.set_visual_phase(self._visual_phase)
+                except Exception:
+                    pass
+
+    def is_click_through_safe(self) -> bool:
+        wins = self.windows
+        if not wins:
+            return True
+        return all(
+            bool(w.is_click_through_safe()) if hasattr(w, "is_click_through_safe") else True
+            for w in wins
+        )
+
     def set_annotations(self, shapes: List[Dict[str, Any]]) -> None:
         self._shapes = list(shapes or [])
         if self._windows:
@@ -923,7 +1319,7 @@ class MultiMonitorOverlay:
 
 
 class AwdiveHudWindow(Gtk.Window):
-    """Top-center floating awdive Glass Pill HUD with voice, text, mode, settings & safety confirm."""
+    """Top-center floating awdive Obsidian DarkGlass Pill HUD with voice, text, state badge, settings & safety confirm."""
 
     def __init__(
         self,
@@ -937,6 +1333,7 @@ class AwdiveHudWindow(Gtk.Window):
         on_confirm: Callable[[bool], None],
         on_settings_change: Callable[[Dict[str, Any]], None],
         on_clear_annotations: Callable[[], None],
+        on_pause: Optional[Callable[[], None]] = None,
         on_scope_toggle: Optional[Callable[[bool], None]] = None,
         on_context_pin: Optional[Callable[[bool], None]] = None,
         on_context_reset: Optional[Callable[[], None]] = None,
@@ -951,6 +1348,7 @@ class AwdiveHudWindow(Gtk.Window):
         self._on_submit = on_submit
         self._on_mic_toggle = on_mic_toggle
         self._on_stop = on_stop
+        self._on_pause = on_pause
         self._on_resume = on_resume
         self._on_confirm = on_confirm
         self._on_settings_change = on_settings_change
@@ -962,7 +1360,15 @@ class AwdiveHudWindow(Gtk.Window):
         self._is_global_submap_active = is_global_submap_active
         self._last_esc_ts = 0.0
         self._active = False
+        self._paused = False
         self._listening = False
+        self._confirming = False
+        self._phase = "idle"
+        self._visual_state = "idle"
+        self._last_engine_state: Dict[str, Any] = {"active": False, "paused_takeover": False, "phase": "idle"}
+        self._spinner_id: int = 0
+        self._spinner_idx: int = 0
+        self._fade_id: int = 0
         self._syncing_ui = False
         self._context_pins: Dict[str, Any] = {}
         self._ledger_count: int = 0
@@ -977,26 +1383,28 @@ class AwdiveHudWindow(Gtk.Window):
         LayerShell.set_layer(self, LayerShell.Layer.OVERLAY)
         LayerShell.set_anchor(self, LayerShell.Edge.TOP, True)
         LayerShell.set_margin(self, LayerShell.Edge.TOP, 14)
-        LayerShell.set_keyboard_mode(self, LayerShell.KeyboardMode.ON_DEMAND)
+        LayerShell.set_keyboard_mode(self, LayerShell.KeyboardMode.NONE)
 
         self._css_provider = Gtk.CssProvider()
-        self._css_provider.load_from_data(_build_hud_css(theme))
+        _load_css_bytes(self._css_provider, _build_hud_css(theme))
         Gtk.StyleContext.add_provider_for_display(
             Gdk.Display.get_default(),
             self._css_provider,
             Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION,
         )
 
-        # Double-Escape instant abort controller
+        # Double-Escape instant abort & single-Escape confirmation cancel controller
         key_ctrl = Gtk.EventControllerKey()
         key_ctrl.connect("key-pressed", self._on_key_pressed)
         self.add_controller(key_ctrl)
+        self.connect("destroy", self._on_hud_destroy)
 
         self._shell = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
         self._shell.add_css_class("awdive-shell")
+        self._shell.add_css_class("state-idle")
         self.set_child(self._shell)
 
-        # Row 1: Brand + Entry + Mic + Mode + Tier + Settings + Resume + Stop
+        # Row 1: Brand + Entry + Mic + Mode + Tier + Settings + Pause + Resume + Stop
         row1 = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=7)
         self._shell.append(row1)
 
@@ -1006,14 +1414,14 @@ class AwdiveHudWindow(Gtk.Window):
 
         self._entry = Gtk.Entry()
         self._entry.add_css_class("awdive-entry")
-        self._entry.set_placeholder_text("Tell awdive what to do or show… (Enter to run · Esc×2 abort)")
+        self._entry.set_placeholder_text("Ask Aither to do or show anything… (Enter to run · Esc close)")
         self._entry.set_hexpand(True)
         self._entry.connect("activate", self._handle_entry_activate)
         row1.append(self._entry)
 
         self._mic_btn = Gtk.Button(label="🎙 Voice")
         self._mic_btn.add_css_class("awdive-btn")
-        self._mic_btn.set_tooltip_text("Speak to awdive (local Whisper STT) — can interrupt mid-task")
+        self._mic_btn.set_tooltip_text("Speak to Aither awdive (local Whisper STT) — interrupts cleanly mid-task")
         self._mic_btn.connect("clicked", lambda *_: self._on_mic_toggle())
         row1.append(self._mic_btn)
 
@@ -1034,28 +1442,43 @@ class AwdiveHudWindow(Gtk.Window):
         # Settings popover button
         self._settings_btn = Gtk.MenuButton(label="⚙")
         self._settings_btn.add_css_class("awdive-btn")
-        self._settings_btn.set_tooltip_text("awdive settings: cursor speed, overlay colors, safety pause")
-        self._settings_btn.set_popover(self._build_settings_popover())
+        self._settings_btn.set_tooltip_text("Aither awdive settings: cursor speed, aura, privacy shield, undo")
+        self._settings_popover = self._build_settings_popover()
+        self._settings_btn.set_popover(self._settings_popover)
         row1.append(self._settings_btn)
+
+        self._pause_btn = Gtk.Button(label="⏸ Pause")
+        self._pause_btn.add_css_class("awdive-btn")
+        self._pause_btn.add_css_class("pause")
+        self._pause_btn.set_tooltip_text("Pause awdive for manual control (or move physical mouse)")
+        self._pause_btn.set_visible(False)
+        self._pause_btn.connect("clicked", self._handle_pause_click)
+        row1.append(self._pause_btn)
 
         self._resume_btn = Gtk.Button(label="▶ Resume")
         self._resume_btn.add_css_class("awdive-btn")
         self._resume_btn.add_css_class("resume")
+        self._resume_btn.set_tooltip_text("Resume paused Aither awdive task")
         self._resume_btn.set_visible(False)
         self._resume_btn.connect("clicked", lambda *_: self._on_resume())
         row1.append(self._resume_btn)
 
-        self._stop_btn = Gtk.Button(label="■ Stop")
+        self._stop_btn = Gtk.Button(label="✕ Close")
         self._stop_btn.add_css_class("awdive-btn")
         self._stop_btn.add_css_class("stop")
-        self._stop_btn.set_tooltip_text("Stop awdive (or press Esc twice / move physical mouse)")
+        self._stop_btn.set_tooltip_text("Close HUD & clear on-screen annotations (Esc)")
         self._stop_btn.connect("clicked", self._handle_stop_click)
         row1.append(self._stop_btn)
 
-        # Row 2: Live Status + Hints
-        row2 = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        # Row 2: Live State Badge + Status + Contextual Hints
+        row2 = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         row2.add_css_class("awdive-status-row")
         self._shell.append(row2)
+
+        self._state_badge = Gtk.Label(label="● Ready")
+        self._state_badge.add_css_class("awdive-state-badge")
+        self._state_badge.add_css_class("state-idle")
+        row2.append(self._state_badge)
 
         self._status_lbl = Gtk.Label(label="Ready · Press Ctrl+Space anytime")
         self._status_lbl.add_css_class("awdive-status-text")
@@ -1064,48 +1487,68 @@ class AwdiveHudWindow(Gtk.Window):
         self._status_lbl.set_ellipsize(3)  # PANGO_ELLIPSIZE_END
         row2.append(self._status_lbl)
 
-        self._hint_lbl = Gtk.Label(label="Move mouse = takeover · Esc×2 = abort · Ctrl+Space = toggle")
+        self._hint_lbl = Gtk.Label(label="OS: AitherOS · Ctrl+Space toggle · Esc close")
         self._hint_lbl.add_css_class("awdive-hint")
         row2.append(self._hint_lbl)
 
-        # Row 3: High-Impact Action Confirmation Bar (hidden unless awaiting confirm)
-        self._confirm_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        # Row 3: Safety-Gate Confirmation Card (plain-English summary + Allow/Cancel affordances)
+        self._confirm_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
         self._confirm_bar.add_css_class("awdive-confirm-bar")
         self._confirm_bar.set_visible(False)
         self._shell.append(self._confirm_bar)
 
-        self._confirm_lbl = Gtk.Label(label="High-impact action paused")
+        confirm_text_col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        confirm_text_col.set_hexpand(True)
+        self._confirm_bar.append(confirm_text_col)
+
+        self._confirm_lbl = Gtk.Label(label="⚠ Confirm high-impact action")
         self._confirm_lbl.add_css_class("awdive-confirm-label")
         self._confirm_lbl.set_xalign(0.0)
-        self._confirm_lbl.set_hexpand(True)
-        self._confirm_bar.append(self._confirm_lbl)
+        self._confirm_lbl.set_ellipsize(3)
+        confirm_text_col.append(self._confirm_lbl)
 
-        allow_btn = Gtk.Button(label="✓ Allow Now")
-        allow_btn.add_css_class("awdive-btn")
-        allow_btn.add_css_class("accent")
-        allow_btn.connect("clicked", lambda *_: self._on_confirm(True))
-        self._confirm_bar.append(allow_btn)
+        self._confirm_detail_lbl = Gtk.Label(label="Paused by Aither safety gate · Esc to cancel")
+        self._confirm_detail_lbl.add_css_class("awdive-confirm-detail")
+        self._confirm_detail_lbl.set_xalign(0.0)
+        self._confirm_detail_lbl.set_ellipsize(3)
+        confirm_text_col.append(self._confirm_detail_lbl)
 
-        deny_btn = Gtk.Button(label="✕ Cancel")
-        deny_btn.add_css_class("awdive-btn")
-        deny_btn.add_css_class("stop")
-        deny_btn.connect("clicked", lambda *_: self._on_confirm(False))
-        self._confirm_bar.append(deny_btn)
+        self._allow_btn = Gtk.Button(label="✓ Allow")
+        self._allow_btn.add_css_class("awdive-btn")
+        self._allow_btn.add_css_class("accent")
+        self._allow_btn.set_tooltip_text("Approve this action now (or say \"allow\" / \"confirm\")")
+        self._allow_btn.connect("clicked", lambda *_: self._on_confirm(True))
+        self._confirm_bar.append(self._allow_btn)
+
+        self._deny_btn = Gtk.Button(label="✕ Cancel")
+        self._deny_btn.add_css_class("awdive-btn")
+        self._deny_btn.add_css_class("stop")
+        self._deny_btn.set_tooltip_text("Cancel this action (Esc or say \"cancel\")")
+        self._deny_btn.connect("clicked", lambda *_: self._on_confirm(False))
+        self._confirm_bar.append(self._deny_btn)
 
         self._refresh_labels()
+        self._sync_visual_state()
 
     def _build_settings_popover(self) -> Gtk.Popover:
         pop = Gtk.Popover()
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         pop.set_child(box)
 
-        title = Gtk.Label(label="awdive Settings")
+        title = Gtk.Label(label="Aither awdive Settings")
+        title.add_css_class("awdive-pop-title")
         title.set_xalign(0.0)
         box.append(title)
 
+        sep1 = Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL)
+        sep1.add_css_class("awdive-pop-sep")
+        box.append(sep1)
+
         # Cursor speed row
         cs_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        cs_row.append(Gtk.Label(label="Cursor:"))
+        cs_lbl = Gtk.Label(label="Cursor:")
+        cs_lbl.add_css_class("awdive-pop-section")
+        cs_row.append(cs_lbl)
         self._cursor_btns: Dict[str, Gtk.Button] = {}
         for spd in ("smooth", "fast", "instant"):
             b = Gtk.Button(label=spd.capitalize())
@@ -1117,7 +1560,9 @@ class AwdiveHudWindow(Gtk.Window):
 
         # Overlay color row (4-tier OS presets + custom auras)
         oc_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
-        oc_row.append(Gtk.Label(label="Aura:"))
+        oc_lbl = Gtk.Label(label="Aura:")
+        oc_lbl.add_css_class("awdive-pop-section")
+        oc_row.append(oc_lbl)
         self._aura_btns: Dict[str, Gtk.Button] = {}
         aura_labels = {
             "auto": "Auto",
@@ -1136,6 +1581,10 @@ class AwdiveHudWindow(Gtk.Window):
             self._aura_btns[key] = b
             oc_row.append(b)
         box.append(oc_row)
+
+        sep2 = Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL)
+        sep2.add_css_class("awdive-pop-sep")
+        box.append(sep2)
 
         # Toggles
         self._vf_chk = Gtk.CheckButton(label="Voice feedback (local TTS)")
@@ -1159,6 +1608,10 @@ class AwdiveHudWindow(Gtk.Window):
         self._scope_btn.set_active(bool(str(self._cfg.get("scope_window") or "").strip()))
         self._scope_btn.connect("toggled", self._handle_scope_toggled)
         box.append(self._scope_btn)
+
+        sep3 = Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL)
+        sep3.add_css_class("awdive-pop-sep")
+        box.append(sep3)
 
         # Context controls row: Pin, Reset, Undo (Rollback)
         ctx_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
@@ -1187,6 +1640,182 @@ class AwdiveHudWindow(Gtk.Window):
         box.append(clr_btn)
 
         return pop
+
+    def _on_hud_destroy(self, *_args: Any) -> None:
+        self._cancel_animations()
+        self._dismiss_settings_popover()
+
+    def _cancel_animations(self) -> None:
+        """Stop all spinner and fade timers cleanly so nothing stays stuck or leaks."""
+        sp_id = getattr(self, "_spinner_id", 0)
+        if sp_id:
+            try:
+                GLib.source_remove(sp_id)
+            except Exception:
+                pass
+            self._spinner_id = 0
+        fade_id = getattr(self, "_fade_id", 0)
+        if fade_id:
+            try:
+                GLib.source_remove(fade_id)
+            except Exception:
+                pass
+            self._fade_id = 0
+
+    def _dismiss_settings_popover(self) -> None:
+        """Close the settings popover cleanly so stale popovers never linger over HUD transitions."""
+        pop = getattr(self, "_settings_popover", None)
+        if pop is None:
+            btn = getattr(self, "_settings_btn", None)
+            if btn is not None and callable(getattr(btn, "get_popover", None)):
+                try:
+                    pop = btn.get_popover()
+                except Exception:
+                    pop = None
+        if pop is not None and callable(getattr(pop, "popdown", None)):
+            try:
+                pop.popdown()
+            except Exception:
+                pass
+
+    def _set_keyboard_mode_safe(self, mode: Any) -> None:
+        try:
+            LayerShell.set_keyboard_mode(self, mode)
+        except Exception:
+            pass
+
+    def _start_fade_in(self) -> None:
+        fade_id = getattr(self, "_fade_id", 0)
+        if fade_id:
+            try:
+                GLib.source_remove(fade_id)
+            except Exception:
+                pass
+            self._fade_id = 0
+        set_op = getattr(self, "set_opacity", None)
+        if not callable(set_op):
+            return
+        if is_reduced_motion_enabled():
+            try:
+                set_op(1.0)
+            except Exception:
+                pass
+            return
+        t0 = time.monotonic()
+        dur_s = 0.14
+        try:
+            set_op(0.0)
+        except Exception:
+            return
+
+        def _step() -> bool:
+            if not getattr(self, "get_visible", lambda: False)():
+                self._fade_id = 0
+                return False
+            frac = min(1.0, max(0.0, (time.monotonic() - t0) / dur_s))
+            eased = 1.0 - (1.0 - frac) ** 3  # smooth cubic ease-out
+            try:
+                set_op(eased)
+            except Exception:
+                self._fade_id = 0
+                return False
+            if frac >= 1.0:
+                self._fade_id = 0
+                return False
+            return True
+
+        try:
+            self._fade_id = GLib.timeout_add(16, _step)
+        except Exception:
+            try:
+                set_op(1.0)
+            except Exception:
+                pass
+
+    def _sync_spinner(self, state: str) -> None:
+        meta = HUD_STATE_META.get(state, HUD_STATE_META["idle"])
+        frames: Tuple[str, ...] = tuple(meta.get("frames") or (meta["glyph"],))
+        should_spin = (
+            len(frames) > 1
+            and state in ("thinking", "acting", "listening")
+            and not is_reduced_motion_enabled()
+            and bool(getattr(self, "get_visible", lambda: True)())
+        )
+        sp_id = getattr(self, "_spinner_id", 0)
+        if not should_spin:
+            if sp_id:
+                try:
+                    GLib.source_remove(sp_id)
+                except Exception:
+                    pass
+                self._spinner_id = 0
+            return
+        if sp_id:
+            return
+
+        def _tick() -> bool:
+            cur = getattr(self, "_visual_state", "idle")
+            if cur not in ("thinking", "acting", "listening") or not getattr(self, "get_visible", lambda: False)():
+                self._spinner_id = 0
+                return False
+            cmeta = HUD_STATE_META.get(cur, HUD_STATE_META["idle"])
+            cframes = tuple(cmeta.get("frames") or (cmeta["glyph"],))
+            idx = (getattr(self, "_spinner_idx", 0) + 1) % len(cframes)
+            self._spinner_idx = idx
+            badge = getattr(self, "_state_badge", None)
+            if badge is not None and callable(getattr(badge, "set_text", None)):
+                badge.set_text(f"{cframes[idx]} {cmeta['label']}")
+            return True
+
+        try:
+            self._spinner_id = GLib.timeout_add(160, _tick)
+        except Exception:
+            self._spinner_id = 0
+
+    def _sync_visual_state(self) -> str:
+        """Apply canonical HUD visual state across shell, state badge, buttons, and spinner."""
+        state = resolve_hud_visual_state(
+            getattr(self, "_last_engine_state", None),
+            listening=bool(getattr(self, "_listening", False)),
+            confirming=bool(getattr(self, "_confirming", False)),
+        )
+        self._visual_state = state
+        meta = HUD_STATE_META.get(state, HUD_STATE_META["idle"])
+
+        shell = getattr(self, "_shell", None)
+        if shell is not None:
+            for st_key in HUD_VISUAL_STATES:
+                shell.remove_css_class(f"state-{st_key}")
+            shell.add_css_class(meta["css"])
+
+        badge = getattr(self, "_state_badge", None)
+        if badge is not None:
+            for st_key in HUD_VISUAL_STATES:
+                badge.remove_css_class(f"state-{st_key}")
+            badge.add_css_class(meta["css"])
+            badge.set_text(f"{meta['glyph']} {meta['label']}")
+
+        if hasattr(self, "_pause_btn"):
+            show_pause = bool(getattr(self, "_active", False)) and state in ("thinking", "acting")
+            self._pause_btn.set_visible(show_pause)
+        if hasattr(self, "_resume_btn"):
+            self._resume_btn.set_visible(state == "paused")
+
+        if state in ("confirm", "paused"):
+            self._dismiss_settings_popover()
+
+        self._sync_spinner(state)
+        return state
+
+    @property
+    def visual_state(self) -> str:
+        return str(getattr(self, "_visual_state", "idle"))
+
+    def _handle_pause_click(self, *_args: Any) -> None:
+        if callable(getattr(self, "_on_pause", None)):
+            self._on_pause()
+        else:
+            self._on_stop()
 
     def _handle_voice_feedback_toggled(self, widget: Gtk.CheckButton) -> None:
         if self._syncing_ui:
@@ -1243,14 +1872,30 @@ class AwdiveHudWindow(Gtk.Window):
         return bool(self._listening)
 
     def _handle_stop_click(self, *_args: Any) -> None:
-        if self._active or self._listening:
+        if getattr(self, "_confirming", False):
+            self._on_confirm(False)
+            return
+        if self._active or self._listening or getattr(self, "_paused", False):
             self._on_stop()
         else:
             self._on_clear_annotations()
             self.hide()
 
     def _on_key_pressed(self, _ctrl: Gtk.EventControllerKey, keyval: int, _kc: int, _state: Gdk.ModifierType) -> bool:
+        if (
+            getattr(self, "_confirming", False)
+            and keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter)
+            and bool(_state & Gdk.ModifierType.ALT_MASK)
+        ):
+            self._last_esc_ts = 0.0
+            self._on_confirm(True)
+            return True
         if keyval == Gdk.KEY_Escape:
+            # Single Esc cancels an active confirmation card immediately (safe & intuitive)
+            if getattr(self, "_confirming", False):
+                self._last_esc_ts = 0.0
+                self._on_confirm(False)
+                return True
             # When the global awdive_active Hyprland submap is active, Escape is routed via esc-tap
             if self._is_global_submap_active and self._is_global_submap_active():
                 return True
@@ -1274,10 +1919,21 @@ class AwdiveHudWindow(Gtk.Window):
             return True
         return False
 
+    def hide(self) -> None:
+        """Close HUD cleanly: cancel animations, dismiss popovers, release keyboard mode."""
+        self._last_esc_ts = 0.0
+        self._cancel_animations()
+        self._dismiss_settings_popover()
+        self._set_keyboard_mode_safe(LayerShell.KeyboardMode.NONE)
+        super().hide()
+
     def show_notice(self, text: str) -> None:
         self._status_lbl.set_text(str(text))
         if not self.get_visible():
+            self._set_keyboard_mode_safe(LayerShell.KeyboardMode.ON_DEMAND)
             self.present()
+            self._start_fade_in()
+            self._sync_spinner(getattr(self, "_visual_state", "idle"))
 
     def _refresh_labels(self) -> None:
         glyph = str(self._theme.get("kicker_glyph") or "◆")
@@ -1340,7 +1996,7 @@ class AwdiveHudWindow(Gtk.Window):
             self._syncing_ui = False
 
         if hasattr(self, "_stop_btn"):
-            running = bool(self._active or self._listening)
+            running = bool(self._active or self._listening or getattr(self, "_paused", False))
             self._stop_btn.set_label("■ Stop" if running else "✕ Close")
             if hasattr(self._stop_btn, "set_tooltip_text"):
                 self._stop_btn.set_tooltip_text(
@@ -1361,7 +2017,7 @@ class AwdiveHudWindow(Gtk.Window):
 
         hint_parts: List[str] = [f"OS: {os_tier_disp}"]
         if mode == "background":
-            hint_parts.append("Background (pointer-free AT-SPI)")
+            hint_parts.append("Background (pointer-free)")
         if pinned_active:
             hint_parts.append(f"📌 Pinned: {pin_win[:16] or 'frozen'}")
         if scope:
@@ -1371,7 +2027,18 @@ class AwdiveHudWindow(Gtk.Window):
             hint_parts.append(f"↩ {ledger_cnt} step{'s' if ledger_cnt != 1 else ''}")
         if not privacy_on:
             hint_parts.append("Privacy Shield OFF")
-        hint_parts.append("Move mouse = takeover · Esc×2 = abort · Ctrl+Space = toggle")
+
+        vstate = str(getattr(self, "_visual_state", "idle"))
+        if vstate == "confirm":
+            hint_parts.append("Esc cancel · Say \"allow\" / \"cancel\"")
+        elif vstate == "listening":
+            hint_parts.append("Speak naturally · Esc stop")
+        elif vstate == "paused":
+            hint_parts.append("Click Resume · Esc×2 abort")
+        elif vstate in ("thinking", "acting"):
+            hint_parts.append("Move mouse = takeover · Esc×2 abort")
+        else:
+            hint_parts.append("Ctrl+Space toggle · Esc close")
         self._hint_lbl.set_text(" · ".join(hint_parts))
 
     def apply_theme(self, theme: Dict[str, Any], cfg: Dict[str, Any]) -> None:
@@ -1380,27 +2047,37 @@ class AwdiveHudWindow(Gtk.Window):
         self._cfg = dict(cfg)
         self._cfg.setdefault("privacy_mask", True)
         self._cfg.setdefault("scope_window", "")
-        self._css_provider.load_from_data(_build_hud_css(theme))
+        _load_css_bytes(self._css_provider, _build_hud_css(theme))
         self._refresh_labels()
+        self._sync_visual_state()
 
     def set_mic_state(self, listening: bool, level: float = 0.0) -> None:
+        prev_listening = bool(getattr(self, "_listening", False))
         self._listening = bool(listening)
         if self._listening:
             bars = "▁▂▃▄▅▆▇█"
             idx = min(len(bars) - 1, max(0, int(round(level * (len(bars) - 1)))))
             self._mic_btn.set_label(f"⏹ {bars[idx]}")
             self._mic_btn.add_css_class("mic-live")
-            self._mic_btn.set_tooltip_text("Recording… click to stop (or press Esc)")
+            self._mic_btn.set_tooltip_text("Listening… click to stop (or press Esc)")
         else:
             self._mic_btn.set_label("🎙 Voice")
             self._mic_btn.remove_css_class("mic-live")
-            self._mic_btn.set_tooltip_text("Speak to awdive (local Whisper STT) — click again to stop")
+            self._mic_btn.set_tooltip_text("Speak to Aither awdive (local Whisper STT) — click again to stop")
         if hasattr(self, "_stop_btn"):
-            self._stop_btn.set_label("■ Stop" if (self._active or self._listening) else "✕ Close")
+            running = bool(self._active or self._listening or getattr(self, "_paused", False))
+            self._stop_btn.set_label("■ Stop" if running else "✕ Close")
+        if prev_listening != self._listening:
+            self._sync_visual_state()
+            if hasattr(self, "_hint_lbl"):
+                self._refresh_labels()
 
     def update_engine_state(self, st: Dict[str, Any]) -> None:
+        self._last_engine_state = dict(st or {})
         self._active = bool(st.get("active"))
         paused = bool(st.get("paused_takeover"))
+        self._paused = paused
+        self._phase = str(st.get("phase") or "idle").strip().lower()
         self._shell.remove_css_class("active")
         self._shell.remove_css_class("paused")
         if self._active:
@@ -1409,8 +2086,10 @@ class AwdiveHudWindow(Gtk.Window):
             self._shell.add_css_class("paused")
 
         self._resume_btn.set_visible(paused)
-        self._stop_btn.set_label("■ Stop" if (self._active or self._listening) else "✕ Close")
-        refresh_needed = False
+        self._stop_btn.set_label("■ Stop" if (self._active or self._listening or paused) else "✕ Close")
+        prev_vstate = getattr(self, "_visual_state", "idle")
+        new_vstate = self._sync_visual_state()
+        refresh_needed = new_vstate != prev_vstate
         if isinstance(st.get("context_pins"), dict) and st["context_pins"] != getattr(self, "_context_pins", None):
             self._context_pins = dict(st["context_pins"])
             refresh_needed = True
@@ -1426,20 +2105,43 @@ class AwdiveHudWindow(Gtk.Window):
                 refresh_needed = True
         if refresh_needed and hasattr(self, "_hint_lbl"):
             self._refresh_labels()
+
+        # Avoid clobbering live voice listening feedback when an idle status heartbeat arrives
+        if self._listening and not self._active and not paused and self._phase in ("idle", ""):
+            return
+
         lat = st.get("last_latency_ms") or 0
-        model = st.get("vision_model") or ""
-        suffix = f"  [{model} · {int(lat)}ms]" if lat and model else (f"  [{model}]" if model else "")
-        self._status_lbl.set_text(f"{st.get('status_text') or 'Ready'}{suffix}")
+        status_txt = str(st.get("status_text") or "Ready").strip()
+        suffix = f" · {int(lat)}ms" if lat and self._active else ""
+        self._status_lbl.set_text(f"{status_txt}{suffix}")
 
     def set_confirmation(self, info: Optional[Dict[str, Any]]) -> None:
         if info:
-            self._confirm_lbl.set_text(f"⚠ {info.get('reason', 'Confirm high-impact action')}")
+            self._confirming = True
+            title, detail = format_confirmation_card(info)
+            self._confirm_lbl.set_text(f"⚠ {title}")
+            if hasattr(self, "_confirm_detail_lbl"):
+                self._confirm_detail_lbl.set_text(detail)
             self._confirm_bar.set_visible(True)
+            self._dismiss_settings_popover()
+            self._sync_visual_state()
+            if hasattr(self, "_hint_lbl"):
+                self._refresh_labels()
             if not self.get_visible():
+                self._set_keyboard_mode_safe(LayerShell.KeyboardMode.ON_DEMAND)
                 self.present()
+                self._start_fade_in()
         else:
+            self._confirming = False
             self._confirm_bar.set_visible(False)
+            self._sync_visual_state()
+            if hasattr(self, "_hint_lbl"):
+                self._refresh_labels()
 
     def show_and_focus(self) -> None:
+        self._last_esc_ts = 0.0
+        self._set_keyboard_mode_safe(LayerShell.KeyboardMode.ON_DEMAND)
         self.present()
+        self._start_fade_in()
+        self._sync_spinner(getattr(self, "_visual_state", "idle"))
         GLib.idle_add(lambda: (self._entry.grab_focus(), False)[1])

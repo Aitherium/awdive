@@ -399,6 +399,7 @@ class VoiceIO:
         self._mic_rt_dir: Optional[Path] = None
         self._tier_home_dir: Optional[Path] = None
         self.last_stt_transport: str = "http"
+        self.last_error: str = ""
         self._rec_proc: Optional[subprocess.Popen] = None
         self._tts_proc: Optional[subprocess.Popen] = None
         self._watch_proc: Optional[subprocess.Popen] = None
@@ -741,6 +742,15 @@ class VoiceIO:
                 return b""
         return None
 
+    def diagnose_mic_availability(self) -> Tuple[bool, str]:
+        """Fast non-blocking preflight check returning (available, plain_english_guidance)."""
+        if not shutil.which("pw-record"):
+            return (
+                False,
+                "Microphone unavailable — PipeWire audio capture (pw-record) isn't installed. Type your command below.",
+            )
+        return (True, "")
+
     def start_listening(
         self,
         *,
@@ -749,7 +759,8 @@ class VoiceIO:
         on_done: Callable[[], None],
         on_partial_transcript: Optional[Callable[[str], None]] = None,
         on_barge_in: Optional[Callable[[], None]] = None,
-        auto_stop_silence_s: float = 1.15,
+        on_error: Optional[Callable[[str], None]] = None,
+        auto_stop_silence_s: float = 1.0,
         max_duration_s: float = 20.0,
         partial_interval_s: float = DEFAULT_PARTIAL_INTERVAL_S,
         partial_min_speech_s: float = DEFAULT_PARTIAL_MIN_SPEECH_S,
@@ -762,7 +773,15 @@ class VoiceIO:
         if self._listening:
             self.stop_listening(cancel=True)
             return False
-        if not shutil.which("pw-record"):
+        self.last_error = ""
+        mic_ok, mic_msg = self.diagnose_mic_availability()
+        if not mic_ok:
+            self.last_error = mic_msg
+            if on_error is not None:
+                try:
+                    on_error(mic_msg)
+                except Exception:
+                    pass
             on_done()
             return False
 
@@ -866,6 +885,20 @@ class VoiceIO:
 
             proc: Optional[subprocess.Popen] = None
             last_lock_refresh = 0.0
+            capture_err_msg = ""
+            hit_max_duration = False
+
+            def _emit_err(msg: str) -> None:
+                clean_err = " ".join(str(msg or "").split()).strip()
+                if not clean_err:
+                    return
+                self.last_error = clean_err
+                if on_error is not None:
+                    try:
+                        on_error(clean_err)
+                    except Exception:
+                        pass
+
             try:
                 if _is_stale():
                     return
@@ -897,11 +930,12 @@ class VoiceIO:
                 while not self._stop_rec.is_set() and self._listen_gen == my_gen:
                     now_loop = time.monotonic()
                     if (now_loop - t0) >= max_duration_s:
+                        hit_max_duration = True
                         break
                     if (now_loop - last_lock_refresh) >= 4.0:
                         self._acquire_mic_floor_lock(ttl_s=max(12.0, float(max_duration_s) + 5.0))
                         last_lock_refresh = now_loop
-                    data = self._read_pipe_chunk(proc.stdout, chunk_bytes, self._stop_rec, timeout_s=0.12)
+                    data = self._read_pipe_chunk(proc.stdout, chunk_bytes, self._stop_rec, timeout_s=0.08)
                     if not data:
                         break
                     chunk_start_byte = len(pcm_chunks)
@@ -975,13 +1009,22 @@ class VoiceIO:
                             barge_in_burst_fired = False
                         if not continuous and (silence_s + 1e-6) >= auto_stop_silence_s:
                             break
+            except OSError:
+                capture_err_msg = "Couldn't open microphone — check your audio input or PipeWire service."
             except Exception:
-                pass
+                capture_err_msg = "Microphone capture interrupted — check your input device or type below."
             finally:
                 partial_stop.set()
                 partial_wakeup.set()
                 if partial_worker is not None and partial_worker.is_alive():
                     partial_worker.join(timeout=0.05)
+
+                proc_rc: Optional[int] = None
+                if proc is not None:
+                    try:
+                        proc_rc = proc.poll()
+                    except Exception:
+                        proc_rc = None
 
                 with self._lock:
                     if proc is not None and self._rec_proc is proc:
@@ -1015,13 +1058,35 @@ class VoiceIO:
                     pass
                 return
 
+            if capture_err_msg:
+                if ws_session is not None:
+                    ws_session.close()
+                _emit_err(capture_err_msg)
+                try:
+                    on_done()
+                except Exception:
+                    pass
+                return
+
+            if len(pcm_chunks) == 0 and proc_rc not in (None, 0):
+                if ws_session is not None:
+                    ws_session.close()
+                _emit_err("Microphone unavailable — check audio input device or PipeWire permissions.")
+                try:
+                    on_done()
+                except Exception:
+                    pass
+                return
+
             # Finalize transcript via WebSocket if active, else transparently fall back to HTTP Whisper
             final_txt = ""
+            stt_failed = False
             if ws_active and ws_session is not None and not ws_session.failed:
                 try:
                     final_txt = ws_session.finish()
                 except Exception:
                     final_txt = ""
+                    stt_failed = True
                 if not final_txt and len(pcm_chunks) >= sample_rate * 2 * 0.35:
                     transport = "ws->http-fallback"
             elif ws_session is not None:
@@ -1031,8 +1096,10 @@ class VoiceIO:
                 try:
                     wav_bytes = _pcm_to_wav(bytes(pcm_chunks), sample_rate)
                     final_txt = self.transcribe_wav(wav_bytes)
+                    stt_failed = False
                 except Exception:
                     final_txt = ""
+                    stt_failed = True
 
             self.last_stt_transport = transport
             if final_txt and not self._cancel_rec.is_set() and self._listen_gen == my_gen:
@@ -1040,6 +1107,16 @@ class VoiceIO:
                     on_transcript(final_txt)
                 except Exception:
                     pass
+            elif stt_failed and speech_detected and not self._cancel_rec.is_set() and self._listen_gen == my_gen:
+                _emit_err("Voice transcription offline — local speech service isn't responding. Type your command instead.")
+            elif (
+                not continuous
+                and not speech_detected
+                and hit_max_duration
+                and not self._cancel_rec.is_set()
+                and self._listen_gen == my_gen
+            ):
+                _emit_err("No voice heard — check if your microphone is muted and try again.")
             try:
                 on_done()
             except Exception:
