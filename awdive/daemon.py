@@ -22,10 +22,9 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from . import __version__
 from . import overlay_hud as _overlay_hud
-from .overlay_hud import AnnotationOverlayWindow, AwdiveHudWindow
-from gi.repository import GLib, Gtk
+from .overlay_hud import AnnotationOverlayWindow, AwdiveHudWindow, GLib, Gtk
 
-from .agent_engine import AwdiveEngine, is_high_risk_action, probe_vision_backend
+from .agent_engine import AwdiveEngine, is_high_risk_action
 from .config import (
     AWDIVE_CFG_PATH,
     DARKGLASS_LIVE_PATH,
@@ -199,8 +198,9 @@ def _fallback_format_replay_table(records: List[Dict[str, Any]]) -> str:
     rows = [header, sep]
     for idx, rec in enumerate(records, start=1):
         clocks = rec.get("clocks") if isinstance(rec.get("clocks"), dict) else rec
-        def _fmt(k: str) -> str:
-            v = clocks.get(k)
+
+        def _fmt(k: str, _c: Dict[str, Any] = clocks) -> str:
+            v = _c.get(k)
             if v is None:
                 return "-"
             try:

@@ -21,15 +21,65 @@ try:
 except OSError:
     pass
 
-import cairo
-import gi
+try:
+    import cairo
+    import gi
 
-gi.require_version("Gtk", "4.0")
-gi.require_version("Gdk", "4.0")
-gi.require_version("Gtk4LayerShell", "1.0")
-from gi.repository import Gdk, GLib, Gtk, Gtk4LayerShell as LayerShell  # noqa: E402
+    gi.require_version("Gtk", "4.0")
+    gi.require_version("Gdk", "4.0")
+    gi.require_version("Gtk4LayerShell", "1.0")
+    from gi.repository import Gdk, GLib, Gtk, Gtk4LayerShell as LayerShell  # noqa: E402
 
-from .config import OVERLAY_COLOR_PRESETS, hex_to_rgb01, load_os_theme
+    HAS_GTK = True
+except Exception:  # pragma: no cover - headless Linux / non-GTK Python environments
+    cairo = None  # type: ignore[assignment]
+    gi = None  # type: ignore[assignment]
+    Gdk = None  # type: ignore[assignment]
+    LayerShell = None  # type: ignore[assignment]
+    HAS_GTK = False
+
+    class _HeadlessGLib:
+        PRIORITY_DEFAULT = 0
+
+        @staticmethod
+        def idle_add(fn: Callable[..., Any], *args: Any) -> int:
+            fn(*args)
+            return 0
+
+        @staticmethod
+        def timeout_add(_ms: int, _fn: Callable[..., Any], *_args: Any) -> int:
+            return 0
+
+        @staticmethod
+        def source_remove(_source_id: int) -> bool:
+            return True
+
+    class _HeadlessWindowBase:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            raise RuntimeError(
+                "GTK4, pycairo, and Gtk4LayerShell are required to open awdive overlay windows"
+            )
+
+        def hide(self) -> None:
+            return None
+
+        def show(self) -> None:
+            return None
+
+        def present(self) -> None:
+            return None
+
+    class _HeadlessGtk:
+        Window = _HeadlessWindowBase
+
+        @staticmethod
+        def init_check() -> bool:
+            return False
+
+    GLib = _HeadlessGLib  # type: ignore[assignment]
+    Gtk = _HeadlessGtk  # type: ignore[assignment]
+
+from .config import hex_to_rgb01
 
 HUD_MODE_CYCLE: Tuple[str, ...] = ("drive", "guide", "background")
 HUD_MODE_META: Dict[str, Tuple[str, str]] = {

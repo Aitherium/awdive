@@ -15,7 +15,10 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from unittest import mock
 
-import cairo
+try:
+    import cairo
+except ImportError:
+    cairo = None  # type: ignore[assignment]
 
 _TESTS_DIR = str(Path(__file__).resolve().parent)
 if _TESTS_DIR not in sys.path:
@@ -494,6 +497,7 @@ class TestMultiMonitorOverlay(unittest.TestCase):
         ctrl.close()
         self.assertEqual(len(ctrl.windows), 0)
 
+    @unittest.skipIf(cairo is None, "pycairo not installed in headless environment")
     def test_annotation_overlay_cairo_draw_translates_global_coords(self) -> None:
         # Exercise AnnotationOverlayWindow._on_draw and _apply_click_through directly on an
         # offscreen Cairo ImageSurface without requiring a live compositor, proving monitor-local

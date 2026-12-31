@@ -17,7 +17,7 @@ import urllib.request
 import uuid
 import wave
 from pathlib import Path
-from typing import Any, Callable, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 try:
     from websockets.exceptions import ConnectionClosedOK as _WsClosedOK

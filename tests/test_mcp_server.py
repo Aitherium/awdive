@@ -25,7 +25,7 @@ from unittest import mock
 _TESTS_DIR = str(Path(__file__).resolve().parent)
 if _TESTS_DIR not in sys.path:
     sys.path.insert(0, _TESTS_DIR)
-from _pkg_isolation import REPO_ROOT as _ROOT, ensure_worktree_pkg, preferred_bin_path  # noqa: E402
+from _pkg_isolation import ensure_worktree_pkg, preferred_bin_path  # noqa: E402
 
 LIB_DIR = ensure_worktree_pkg("awdive/mcp_server.py")
 BIN_PATH = preferred_bin_path()

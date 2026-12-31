@@ -3,9 +3,7 @@ from __future__ import annotations
 
 import io
 import json
-import os
 import sys
-import tempfile
 import threading
 import time
 import unittest
@@ -18,14 +16,13 @@ from PIL import Image
 _TESTS_DIR = str(Path(__file__).resolve().parent)
 if _TESTS_DIR not in sys.path:
     sys.path.insert(0, _TESTS_DIR)
-from _pkg_isolation import REPO_ROOT as _ROOT, ensure_worktree_pkg  # noqa: E402
+from _pkg_isolation import ensure_worktree_pkg  # noqa: E402
 
 ensure_worktree_pkg("awdive/context_manager.py")
 
 from awdive import context_manager as cm
 from awdive import daemon as daemon_mod
 from awdive import screen_stream
-from awdive import wayland_input
 from awdive.context_manager import (
     ActionLedger,
     ContextManager,
@@ -298,7 +295,6 @@ class TestFailClosedScopeAndDaemonContextRoutes(unittest.TestCase):
 
     def test_engine_planner_uses_nonce_fence_and_sensitive_redaction(self) -> None:
         import base64
-        import io
         from PIL import Image
         from awdive import agent_engine
         from awdive.screen_stream import ScreenFrame

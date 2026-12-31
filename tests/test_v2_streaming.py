@@ -5,10 +5,8 @@ import base64
 import importlib.util
 import io
 import json
-import os
 import sys
 import tempfile
-import threading
 import time
 import unittest
 import urllib.error

@@ -9,7 +9,6 @@ import sys
 import tempfile
 import threading
 import time
-import types
 import unittest
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
