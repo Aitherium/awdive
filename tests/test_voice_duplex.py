@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import array
-import importlib.util
 import math
 import sys
 import threading

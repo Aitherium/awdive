@@ -863,7 +863,7 @@ def _extract_ocr_boxes(frame: ScreenFrame, max_items: int = 60) -> List[str]:
         from PIL import Image as _Image, ImageOps as _ImageOps
         im = _Image.open(_io.BytesIO(frame.jpeg_bytes)).convert("L")
         # Detect dark-mode desktop and invert for crisp OCR
-        mean_luma = sum(im.resize((32, 20)).getdata()) / 640.0
+        mean_luma = sum(im.resize((32, 20)).tobytes()) / 640.0
         if mean_luma < 128.0:
             im = _ImageOps.invert(im)
         ocr_w, ocr_h = im.size
@@ -4842,7 +4842,11 @@ class AwdiveEngine:
                 streamed_finished = False
                 live_action_count = 0
 
-                def _on_streamed_action(act: Dict[str, Any], act_timing: telemetry.ActionTiming) -> bool:
+                def _on_streamed_action(
+                    act: Dict[str, Any],
+                    act_timing: telemetry.ActionTiming,
+                    _frame: Any = frame,
+                ) -> bool:
                     nonlocal streamed_finished, live_action_count
                     if not self._is_run_current(run_id, stop_ev):
                         return True
@@ -4854,7 +4858,7 @@ class AwdiveEngine:
                     self._emit_state()
                     summary, done = self._exec_action(
                         act,
-                        frame,
+                        _frame,
                         run_id=run_id,
                         stop_ev=stop_ev,
                         timing=act_timing,

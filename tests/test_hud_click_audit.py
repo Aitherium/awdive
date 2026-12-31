@@ -1,7 +1,6 @@
 """Exhaustive click-everything audit tests for awdive Overlay HUD & Daemon endpoints."""
 from __future__ import annotations
 
-import json
 import re
 import sys
 import tempfile

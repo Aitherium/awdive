@@ -8,7 +8,7 @@ import sys
 import threading
 import unittest
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, List, Optional, Tuple
 from unittest import mock
 
 from PIL import Image, ImageDraw
@@ -16,7 +16,7 @@ from PIL import Image, ImageDraw
 _TESTS_DIR = str(Path(__file__).resolve().parent)
 if _TESTS_DIR not in sys.path:
     sys.path.insert(0, _TESTS_DIR)
-from _pkg_isolation import REPO_ROOT as _ROOT, ensure_worktree_pkg  # noqa: E402
+from _pkg_isolation import ensure_worktree_pkg  # noqa: E402
 
 ensure_worktree_pkg("awdive/atspi_tree.py")
 
