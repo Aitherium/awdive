@@ -15,7 +15,9 @@ import sys
 import threading
 import time
 import traceback
+import urllib.error
 import urllib.parse
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -61,6 +63,128 @@ from .wayland_input import (
 
 ESC_DOUBLE_TAP_WINDOW_S = 0.55
 VALID_MODES = ("drive", "guide", "background")
+VOICE_CHAT_PROMPT_PREFIX = "[Voice mode on HomeOS — reply in 1-3 concise spoken sentences.]"
+VOICE_CHAT_TIMEOUT_S = 75.0
+
+_WAKE_PREFIX_RE = re.compile(
+    r"^(?:(?:hey|hi|ok|okay|yo|hello)\s*,?\s*)?aither\b[\s,.:;!?-]*",
+    re.IGNORECASE,
+)
+_EXPLICIT_GUI_DIRECTIVE_RE = re.compile(
+    r"^(?:(?:please|can\s+you|could\s+you|would\s+you|will\s+you)\s+)?"
+    r"(?:use\s+awdive\b|awdive\b|drive(?:\s+my\s+screen|\s+this|\s+to)?\b|"
+    r"guide\s+(?:me|us|this|through|to)\b|highlight\b|annotate\b|"
+    r"point\s+(?:at|to)\b|show\s+me\s+where\b)",
+    re.IGNORECASE,
+)
+_CONVERSATIONAL_OPENER_RE = re.compile(
+    r"^(?:"
+    r"what(?:'s|s|\s+is|\s+are|\s+was|\s+were|\s+do|\s+does|\s+did|\s+window|\s+app|\s+time|\s+weather|\s+about)?\b|"
+    r"who(?:'s|s|\s+is|\s+are)?\b|"
+    r"where(?:'s|s|\s+is|\s+are)?\b|"
+    r"when(?:'s|s|\s+is|\s+are|\s+did)?\b|"
+    r"why(?:'s|s|\s+is|\s+are|\s+did|\s+do)?\b|"
+    r"how(?:'s|s|\s+is|\s+are|\s+do|\s+does|\s+did|\s+much|\s+many|\s+long|\s+far|\s+old|\s+to)?\b|"
+    r"is\s+(?:there|my|the|it|this|that)\b|"
+    r"are\s+(?:there|my|the|we|you)\b|"
+    r"do\s+(?:you|we|i)\b|does\s+|did\s+|have\s+i\b|has\s+|should\s+i\b|"
+    r"ask\s+|tell\s+me\b|explain\b|summarize\b|summarise\b|"
+    r"check\s+(?:my|the|if|whether|on|status|gpu|cpu|temp|temperature|mail|email|calendar|weather|fleet|build|ci|pr|prs|nodes|messages|inbox|notifications|disk|memory|ram|battery)\b|"
+    r"describe\b|list\s+my\b|read\s+my\b|"
+    r"give\s+me\s+(?:a\s+)?(?:summary|update|status|report|overview|idea|list|recipe|joke|fact)\b|"
+    r"status\s+of\b|report\s+on\b|"
+    r"hello\b|hi\b|hey\b|good\s+(?:morning|afternoon|evening|night)\b|thanks\b|thank\s+you\b"
+    r")",
+    re.IGNORECASE,
+)
+_POLITE_PREFIX_RE = re.compile(
+    r"^(?:please|can\s+you|could\s+you|would\s+you|will\s+you|go\s+ahead\s+and|help\s+me|just)\s+",
+    re.IGNORECASE,
+)
+_GUI_ACTION_VERB_RE = re.compile(
+    r"^(?:"
+    r"(?:(?:left|right|middle|double|triple)[\s-]*)?click\b|"
+    r"tap\b|press\b|hit\s+(?:enter|return|escape|esc|tab|space|backspace|delete|ctrl|alt|super|key)\b|"
+    r"type\b|write\s+(?:in|into)\b|enter\s+(?:text|my|the|in|into)\b|"
+    r"paste\b|copy\b|cut\b|scroll\b|swipe\b|drag\b|drop\b|hover\b|"
+    r"move\s+(?:the\s+)?(?:mouse|cursor|pointer|window)\b|"
+    r"focus\b|maximize\b|maximise\b|minimize\b|minimise\b|restore\s+(?:the\s+)?window\b|"
+    r"snap\s+(?:left|right|window)\b|resize\b|"
+    r"close\s+(?:this|the|that|current|active)?\s*(?:window|tab|app|application|dialog|popup|modal|menu)\b|"
+    r"(?:reopen|new|next|prev(?:ious)?)\s+tab\b|"
+    r"switch\s+(?:to\s+)?(?:tab|window|workspace|app|firefox|chrome|chromium|brave|terminal|vscode|code|slack|discord|browser)\b|"
+    r"navigate\s+(?:to|back|forward)\b|"
+    r"go\s+(?:back|forward|to\s+(?:https?://|[a-z0-9.-]+\.(?:com|org|net|io|ai|dev|app|gov|edu)\b|the\s+(?:next|previous|back|home|settings|menu|tab|page|url|address|bar|top|bottom)))\b|"
+    r"open\s+(?:the\s+)?(?:app|application|menu|launcher|settings|browser|terminal|console|shell|files?|folder|directory|tab|window|url|link|website|page|firefox|chrome|chromium|brave|edge|safari|vscode|code|editor|slack|discord|spotify|calculator|notes|calendar|mail|email|blender|obs|steam|gimp|libreoffice|homeos|aitheros|uprizeos|https?://|[a-z0-9.-]+\.(?:com|org|net|io|ai|dev)\b)|"
+    r"launch\s+|fill\s+(?:in|out)\b|submit\s+(?:the\s+)?(?:form|button|page)\b|"
+    r"select\s+(?:all\b|the\s+.+?\b(?:button|tab|menu|item|option|dropdown|field|box|checkbox|radio|link|file|folder)\b)|"
+    r"check\s+the\s+(?:box|checkbox)\b|uncheck\b|toggle\s+the\s+(?:switch|checkbox|button|menu)\b|"
+    r"take\s+a\s+screenshot\b|screenshot\b|find\s+and\s+click\b"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def is_gui_computer_use_request(text: str) -> bool:
+    """Return True when spoken text is an explicit GUI screen-action request, False for conversational agent chat."""
+    clean = " ".join(str(text or "").split()).strip()
+    if not clean:
+        return False
+    stripped = _WAKE_PREFIX_RE.sub("", clean).strip()
+    if not stripped:
+        return False
+    if _EXPLICIT_GUI_DIRECTIVE_RE.match(stripped):
+        return True
+    if _CONVERSATIONAL_OPENER_RE.match(stripped):
+        return False
+
+    core = stripped
+    for _ in range(2):
+        nxt = _POLITE_PREFIX_RE.sub("", core).strip()
+        if nxt == core or not nxt:
+            break
+        core = nxt
+
+    if _EXPLICIT_GUI_DIRECTIVE_RE.match(core):
+        return True
+    if _CONVERSATIONAL_OPENER_RE.match(core):
+        return False
+
+    ig = _load_optional_awdive_module("instant_grammar")
+    match_fn = getattr(ig, "match_instant_command", None) if ig is not None else None
+    if callable(match_fn):
+        try:
+            m = match_fn(core)
+            if m is not None:
+                acts = getattr(m, "actions", None) or []
+                if any(isinstance(a, dict) and str(a.get("type") or "").lower() != "os_control" for a in acts):
+                    return True
+        except Exception:
+            pass
+
+    return bool(_GUI_ACTION_VERB_RE.match(core))
+
+
+def _read_aither_daemon_token(home: Optional[Path] = None) -> str:
+    env_tok = str(os.environ.get("AITHER_DAEMON_TOKEN") or "").strip()
+    if env_tok:
+        return env_tok
+    candidates: List[Path] = []
+    env_path = str(os.environ.get("AITHER_DAEMON_TOKEN_PATH") or "").strip()
+    if env_path:
+        candidates.append(Path(env_path).expanduser())
+    h = home if home is not None else Path.home()
+    candidates.append(h / ".aither" / "daemon-token")
+    candidates.append(Path(f"/run/user/{os.getuid()}/aither/daemon-token"))
+    for tp in candidates:
+        try:
+            if tp.is_file():
+                tok = tp.read_text(encoding="utf-8", errors="ignore").strip()
+                if tok:
+                    return tok
+        except OSError:
+            continue
+    return ""
 
 # Minimal fallback hard-deny patterns used ONLY when safety_gate.py is not yet present.
 _FALLBACK_HARD_DENY_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
@@ -969,8 +1093,127 @@ class AwdiveDaemon:
                     pass
             return False
 
-        self.engine.start_task(txt)
+        clean_txt = " ".join(str(txt or "").split()).strip()
+        if not clean_txt:
+            return False
+        if is_gui_computer_use_request(clean_txt):
+            self.engine.start_task(clean_txt)
+            return False
+        self._dispatch_conversational_voice(clean_txt)
         return False
+
+    def _voice_chat_url(self) -> str:
+        cfg_url = str(getattr(self, "cfg", {}).get("agent_chat_url") or "").strip()
+        if cfg_url:
+            return cfg_url
+        env_url = str(os.environ.get("AWDIVE_AGENT_CHAT_URL") or "").strip()
+        if env_url:
+            return env_url
+        raw_port = str(os.environ.get("AWNIX_AGENT_PORT") or "10001").strip()
+        port = int(raw_port) if raw_port.isdigit() else 10001
+        return f"http://127.0.0.1:{port}/chat"
+
+    def _query_conversational_agent(
+        self,
+        txt: str,
+        *,
+        session_id: str = "awdive-voice",
+        timeout_s: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        tok = _read_aither_daemon_token()
+        if not tok:
+            return {"ok": False, "error": "daemon_token_missing", "reply": ""}
+        url = self._voice_chat_url()
+        eff_timeout = float(timeout_s) if timeout_s is not None else max(60.0, float(VOICE_CHAT_TIMEOUT_S))
+        payload = json.dumps(
+            {
+                "message": f"{VOICE_CHAT_PROMPT_PREFIX}\n{txt}",
+                "session_id": str(session_id or "awdive-voice").strip()[:64] or "awdive-voice",
+            }
+        ).encode("utf-8")
+        req = urllib.request.Request(
+            url,
+            data=payload,
+            headers={
+                "Content-Type": "application/json",
+                "X-Aither-Local-Token": tok,
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=eff_timeout) as resp:
+                raw = resp.read().decode("utf-8", errors="replace") or "{}"
+            doc = json.loads(raw) if raw.strip() else {}
+            if not isinstance(doc, dict):
+                doc = {}
+            reply = " ".join(
+                str(doc.get("response") or doc.get("reply") or doc.get("text") or "").split()
+            ).strip()
+            return {
+                "ok": True,
+                "reply": reply,
+                "model": str(doc.get("model") or ""),
+                "tool_calls": list(doc.get("tool_calls") or []),
+                "session_id": str(session_id or "awdive-voice"),
+            }
+        except Exception as exc:
+            return {
+                "ok": False,
+                "error": "agent_unreachable",
+                "detail": str(exc)[:180],
+                "reply": "",
+            }
+
+    def _dispatch_conversational_voice(
+        self,
+        txt: str,
+        *,
+        sync: bool = False,
+        speak: bool = True,
+        session_id: str = "awdive-voice",
+    ) -> Optional[Dict[str, Any]]:
+        clean = " ".join(str(txt or "").split()).strip()
+        if not clean:
+            return {"ok": False, "error": "empty_transcript", "reply": ""}
+
+        def _set_hud(msg: str) -> None:
+            if self.hud and hasattr(self.hud, "_status_lbl"):
+                self._ui_call(lambda s=msg: self.hud._status_lbl.set_text(s[:88]))
+
+        _set_hud(f"Thinking… {clean[:66]}")
+        bridge = self._maybe_bridge()
+        if bridge is not None:
+            bridge.emit_neuron_pulse_async("executive", "aither", 0.85, f"Voice chat: {clean[:90]}")
+
+        def _run() -> Dict[str, Any]:
+            res = self._query_conversational_agent(clean, session_id=session_id)
+            reply = str(res.get("reply") or "").strip()
+            if res.get("ok") and reply:
+                _set_hud(reply)
+                if bridge is not None:
+                    bridge.emit_neuron_pulse_async("voice", "aither", 0.85, f"Voice reply: {reply[:90]}")
+                speak_fn = getattr(getattr(self, "voice", None), "speak", None)
+                if speak and callable(speak_fn):
+                    try:
+                        speak_fn(reply, enabled=bool(getattr(self, "cfg", {}).get("voice_feedback", True)))
+                    except TypeError:
+                        try:
+                            speak_fn(reply)
+                        except Exception:
+                            pass
+                    except Exception:
+                        pass
+            else:
+                err_s = str(res.get("detail") or res.get("error") or "Aither chat unavailable")
+                _set_hud(f"Chat unavailable: {err_s[:64]}")
+            return res
+
+        if sync:
+            return _run()
+        t = threading.Thread(target=_run, name="awdive-voice-chat", daemon=True)
+        self._voice_chat_thread = t
+        t.start()
+        return None
 
     def _handle_stop(self, reason: str = "Stopped by user") -> None:
         try:
@@ -2487,6 +2730,69 @@ class AwdiveDaemon:
             self._stop_mic_and_reset_ui(reset_status=True)
             return {"ok": True, "action": "voice_stop", "listening": False}
 
+        if action in ("voice_transcript", "voice-transcript", "voice_chat", "voice-chat"):
+            txt = " ".join(str(cmd.get("text") or cmd.get("transcript") or cmd.get("command") or "").split()).strip()
+            if not txt:
+                return {"ok": False, "action": "voice_transcript", "error": "text is required"}
+            sync = _parse_bool(cmd.get("sync"), True)
+            speak = _parse_bool(cmd.get("speak"), False)
+            sid = str(cmd.get("session_id") or "awdive-voice").strip()[:64] or "awdive-voice"
+            if not _parse_bool(cmd.get("skip_os_control"), False):
+                os_act = os_control.parse_os_control(txt)
+                if os_act is not None:
+                    res_os = os_control.execute_os_control(
+                        os_act,
+                        engine=getattr(self, "engine", None),
+                        daemon=self,
+                        os_tier=self._resolve_os_tier(),
+                    )
+                    spoken = str(res_os.get("spoken_reply") or res_os.get("action_summary") or "").strip()
+                    if speak and spoken:
+                        speak_fn = getattr(getattr(self, "voice", None), "speak", None)
+                        if callable(speak_fn):
+                            try:
+                                speak_fn(spoken, enabled=bool(getattr(self, "cfg", {}).get("voice_feedback", True)))
+                            except Exception:
+                                pass
+                    return {
+                        "ok": bool(res_os.get("ok", True)),
+                        "action": "voice_transcript",
+                        "route": "os_control",
+                        "text": txt,
+                        "reply": spoken,
+                        "result": res_os,
+                    }
+            if is_gui_computer_use_request(txt):
+                dry_run = _parse_bool(cmd.get("dry_run"), False)
+                if dry_run:
+                    return {
+                        "ok": True,
+                        "action": "voice_transcript",
+                        "route": "gui_drive",
+                        "text": txt,
+                        "dispatched": False,
+                        "dry_run": True,
+                    }
+                eng_res = self.engine.start_task(txt)
+                return {
+                    "ok": bool(eng_res.get("ok", True)) if isinstance(eng_res, dict) else True,
+                    "action": "voice_transcript",
+                    "route": "gui_drive",
+                    "text": txt,
+                    "dispatched": True,
+                    "result": eng_res if isinstance(eng_res, dict) else {},
+                }
+            chat_res = self._dispatch_conversational_voice(txt, sync=sync, speak=speak, session_id=sid)
+            if not sync:
+                return {"ok": True, "action": "voice_transcript", "route": "conversational", "text": txt, "pending": True}
+            chat_doc = chat_res if isinstance(chat_res, dict) else {"ok": False, "error": "empty_response"}
+            return {
+                **chat_doc,
+                "action": "voice_transcript",
+                "route": "conversational",
+                "text": txt,
+            }
+
         if action == "voice":
             raw_state = cmd.get("state")
             force: Optional[bool] = None
@@ -2727,6 +3033,8 @@ class AwdiveDaemon:
                     data["action"] = "rollback"
                 elif p == "voice/stop":
                     data["action"] = "voice_stop"
+                elif p in ("voice/transcript", "voice/chat"):
+                    data["action"] = "voice_transcript"
                 elif p == "background":
                     data["action"] = "background"
                 else:
