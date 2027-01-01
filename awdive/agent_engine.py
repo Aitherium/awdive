@@ -3019,6 +3019,135 @@ class AwdiveEngine:
                     break
         return None
 
+    def _omnivision_fallback_enabled(self) -> bool:
+        """Return True when optional fail-soft awscreen OmniVision fallback is enabled."""
+        if self.cfg.get("omnivision_grounding_fallback") is False:
+            return False
+        env_flag = str(os.environ.get("AWDIVE_OMNIVISION_FALLBACK", "")).strip().lower()
+        return env_flag not in ("0", "false", "no", "off")
+
+    def _should_omnivision_fallback(
+        self,
+        act: Dict[str, Any],
+        *,
+        grounder_failed: bool = False,
+    ) -> bool:
+        """Decide whether a click target should fall back to awscreen.omnivision.find_element.
+
+        Triggers when whole-frame grounding failed, coordinates are missing, confidence is
+        explicitly low (< threshold), or refinement was explicitly requested on a named target.
+        """
+        if not self._omnivision_fallback_enabled():
+            return False
+        label = str(act.get("label") or act.get("target") or "").strip()
+        if not label:
+            return False
+        explicit = (
+            bool(act.get("omnivision_refine"))
+            or bool(act.get("refine_grounding"))
+            or bool(self.cfg.get("refine_grounding"))
+        )
+        if explicit:
+            return True
+        if bool(act.get("high_confidence")):
+            return False
+        if grounder_failed:
+            return True
+        if act.get("x") is None or act.get("y") is None:
+            return True
+        if "confidence" in act and act.get("confidence") is not None:
+            try:
+                thresh = float(self.cfg.get("omnivision_confidence_threshold") or 0.75)
+                if float(act["confidence"]) < thresh:
+                    return True
+            except (TypeError, ValueError):
+                pass
+        return False
+
+    def _refine_click_with_omnivision(
+        self,
+        act: Dict[str, Any],
+        frame: ScreenFrame,
+    ) -> Optional[Tuple[float, float, str]]:
+        """Fail-soft precision grounding via awscreen.omnivision.find_element (3-tier).
+
+        Runs Tier 0 (frame AT-SPI) -> Tier 1 (CPU blobs/OCR/neurons) -> Tier 2 (Set-of-Mark
+        on resident mmproj). Returns ``(nx, ny, tier_used)`` in 0..1000 coords, or ``None``.
+        """
+        label = str(act.get("label") or act.get("target") or "").strip()
+        if not label:
+            return None
+        try:
+            from PIL import Image
+            from awscreen.omnivision import find_element as _ov_find_element
+        except Exception:
+            return None
+
+        try:
+            raw = getattr(frame, "jpeg_bytes", b"")
+            if not raw:
+                b64 = str(getattr(frame, "b64_jpeg", "") or "").strip()
+                if b64:
+                    raw = base64.b64decode(b64)
+            if not raw:
+                return None
+            with Image.open(io.BytesIO(raw)) as im_raw:
+                img = im_raw.convert("RGB")
+            iw, ih = img.size
+            if iw <= 0 or ih <= 0:
+                return None
+
+            # Forward frame's already-collected AT-SPI elements as Tier-0 snapshot (0ms GPU).
+            atspi_snap: Any = None
+            raw_atspi = getattr(frame, "atspi_elements", None)
+            if isinstance(raw_atspi, list) and raw_atspi:
+                nodes = []
+                for el in raw_atspi:
+                    if not isinstance(el, dict):
+                        continue
+                    name = str(el.get("name") or "").strip()
+                    role = str(el.get("role") or "").strip().replace("-", " ")
+                    try:
+                        ex = int(round(float(el.get("x", 0)) * iw / 1000.0))
+                        ey = int(round(float(el.get("y", 0)) * ih / 1000.0))
+                        ew = max(1, int(round(float(el.get("w", 0)) * iw / 1000.0)))
+                        eh = max(1, int(round(float(el.get("h", 0)) * ih / 1000.0)))
+                    except (TypeError, ValueError):
+                        continue
+                    if name or role:
+                        nodes.append({
+                            "name": name,
+                            "role": role,
+                            "rect": [ex, ey, ew, eh],
+                            "is_enabled": True,
+                        })
+                if nodes:
+                    atspi_snap = {"source": "awdive-frame", "nodes": nodes}
+
+            allow_som = bool(self.cfg.get("omnivision_allow_som", True))
+            threshold = max(0.1, min(0.95, float(self.cfg.get("omnivision_find_threshold") or 0.35)))
+            timeout_s = max(1.0, min(20.0, float(self.cfg.get("omnivision_timeout_s") or 8.0)))
+
+            res = _ov_find_element(
+                img,
+                label,
+                threshold=threshold,
+                atspi=atspi_snap,
+                allow_som=allow_som,
+                timeout=timeout_s,
+            )
+            if not getattr(res, "found", False):
+                return None
+            ct = getattr(res, "click_target", None)
+            if not isinstance(ct, dict) or "x" not in ct or "y" not in ct:
+                return None
+            nx = max(0.0, min(1000.0, float(ct["x"]) * 1000.0 / float(iw)))
+            ny = max(0.0, min(1000.0, float(ct["y"]) * 1000.0 / float(ih)))
+            tier = str(getattr(res, "tier_used", "") or "omnivision")
+            return (round(nx, 2), round(ny, 2), tier)
+        except Exception:
+            return None
+
     def _collect_frame_dom_elements(self, frame: ScreenFrame) -> List[Dict[str, Any]]:
         """Collect interactive browser DOM elements via CDP when the active window is a browser/Electron app."""
         existing = getattr(frame, "dom_elements", None)
@@ -4435,11 +4564,24 @@ class AwdiveEngine:
             nx = float(cursor_fallback[0] if raw_x is None else raw_x)
             ny = float(cursor_fallback[1] if raw_y is None else raw_y)
             refined_tag = ""
+            grounder_attempted = False
+            grounder_succeeded = False
             if frame is not None and self._should_refine_click(act):
+                grounder_attempted = True
                 refined = self._refine_click_with_grounder(act, frame)
                 if refined is not None:
                     nx, ny = refined
                     refined_tag = " [grounded]"
+                    grounder_succeeded = True
+            if (
+                frame is not None
+                and not grounder_succeeded
+                and self._should_omnivision_fallback(act, grounder_failed=grounder_attempted)
+            ):
+                ov_hit = self._refine_click_with_omnivision(act, frame)
+                if ov_hit is not None:
+                    nx, ny, ov_tier = ov_hit
+                    refined_tag = f" [omnivision:{ov_tier}]"
             lx, ly = self.input.norm_to_logical(nx, ny)
             btn = str(act.get("button") or "left").lower()
             clicks = int(act.get("clicks") or 1)
